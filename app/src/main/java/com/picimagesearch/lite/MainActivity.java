@@ -223,6 +223,8 @@ public class MainActivity extends Activity {
         lensAutoFinishStarted = true;
         if (backgroundLensView != null) {
             backgroundLensView.stopLoading();
+            if (backgroundLensView.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) backgroundLensView.getParent()).removeView(backgroundLensView);
             backgroundLensView.destroy();
             backgroundLensView = null;
         }
@@ -258,6 +260,8 @@ public class MainActivity extends Activity {
         lensAutoFinishStarted = true;
         if (backgroundLensView != null) {
             backgroundLensView.stopLoading();
+            if (backgroundLensView.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) backgroundLensView.getParent()).removeView(backgroundLensView);
             backgroundLensView.destroy();
             backgroundLensView = null;
         }
@@ -389,6 +393,8 @@ public class MainActivity extends Activity {
                 lensAutoFinishStarted = true;
                 if (backgroundLensView != null) {
                     backgroundLensView.stopLoading();
+                    if (backgroundLensView.getParent() instanceof android.view.ViewGroup)
+                        ((android.view.ViewGroup) backgroundLensView.getParent()).removeView(backgroundLensView);
                     backgroundLensView.destroy();
                     backgroundLensView = null;
                 }
