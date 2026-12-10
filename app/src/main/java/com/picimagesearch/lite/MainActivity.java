@@ -289,23 +289,20 @@ public class MainActivity extends Activity {
                 || generation != batchWarmupGeneration || !batchCookiesCleared || batchWarmupComplete) return;
         batchWarmupComplete = true;
         CookieManager.getInstance().flush();
-        status.setText("جارٍ البحث في الصور على دفعات...");
-        launchNextLensBatch(generation);
-    }
-
-    // Launch at most three independent Lens sessions, then start the next group
-    // three seconds later without waiting for the current group to finish.
-    private void launchNextLensBatch(int generation) {
-        if (!batchSearchActive || generation != batchGeneration || !batchWarmupComplete) return;
-        int end = Math.min(batchImageIndex + 3, lensJobs.size());
-        for (int i = batchImageIndex; i < end; i++) {
+        status.setText("جارٍ تجهيز جلسات البحث...");
+        // Create every hidden Lens WebView together. Only image uploads are staggered.
+        batchImageIndex = lensJobs.size();
+        for (int i = 0; i < lensJobs.size(); i++) {
             LensJob job = lensJobs.get(i);
-            if (isCurrentJob(job)) createHiddenLensSession(job);
-        }
-        batchImageIndex = end;
-        status.setText("جارٍ البحث في الصور: " + batchImageIndex + " من " + batchImages.size());
-        if (batchImageIndex < lensJobs.size()) {
-            uiHandler.postDelayed(() -> launchNextLensBatch(generation), 3000);
+            if (!isCurrentJob(job)) continue;
+            createHiddenLensSession(job);
+            final long delay = i * 3000L;
+            uiHandler.postDelayed(() -> {
+                if (isCurrentJob(job) && !job.uploadStarted) {
+                    job.uploadStarted = true;
+                    startLensUpload(job);
+                }
+            }, delay);
         }
     }
 
@@ -347,11 +344,7 @@ public class MainActivity extends Activity {
         web.setWebViewClient(new WebViewClient() {
             @Override public void onPageFinished(WebView view, String url) {
                 if (!isCurrentJob(job)) return;
-                if (!job.uploadStarted && url != null && url.toLowerCase(java.util.Locale.US).contains("google.com")) {
-                    job.uploadStarted = true;
-                    cookies.flush();
-                    startLensUpload(job);
-                } else if (job.uploadStarted && job.resultsLoaded && !job.pollingStarted) {
+                if (job.uploadStarted && job.resultsLoaded && !job.pollingStarted) {
                     job.pollingStarted = true;
                     pollLensDom(job);
                 }
@@ -361,12 +354,6 @@ public class MainActivity extends Activity {
         web.setAlpha(0f);
         resultsRoot.addView(web, new LinearLayout.LayoutParams(1, 1));
         web.loadUrl("https://lens.google.com/");
-        uiHandler.postDelayed(() -> {
-            if (isCurrentJob(job) && !job.uploadStarted) {
-                job.uploadStarted = true;
-                startLensUpload(job);
-            }
-        }, 6500);
     }
 
     private boolean isCurrentJob(LensJob job) {
