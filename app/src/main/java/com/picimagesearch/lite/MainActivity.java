@@ -289,9 +289,23 @@ public class MainActivity extends Activity {
                 || generation != batchWarmupGeneration || !batchCookiesCleared || batchWarmupComplete) return;
         batchWarmupComplete = true;
         CookieManager.getInstance().flush();
-        status.setText("جارٍ البحث في " + batchImages.size() + " صورة بالتوازي...");
-        for (LensJob job : new ArrayList<>(lensJobs)) {
+        status.setText("جارٍ البحث في الصور على دفعات...");
+        launchNextLensBatch(generation);
+    }
+
+    // Launch at most three independent Lens sessions, then start the next group
+    // three seconds later without waiting for the current group to finish.
+    private void launchNextLensBatch(int generation) {
+        if (!batchSearchActive || generation != batchGeneration || !batchWarmupComplete) return;
+        int end = Math.min(batchImageIndex + 3, lensJobs.size());
+        for (int i = batchImageIndex; i < end; i++) {
+            LensJob job = lensJobs.get(i);
             if (isCurrentJob(job)) createHiddenLensSession(job);
+        }
+        batchImageIndex = end;
+        status.setText("جارٍ البحث في الصور: " + batchImageIndex + " من " + batchImages.size());
+        if (batchImageIndex < lensJobs.size()) {
+            uiHandler.postDelayed(() -> launchNextLensBatch(generation), 3000);
         }
     }
 
@@ -369,7 +383,8 @@ public class MainActivity extends Activity {
         for (LensJob item : lensJobs) if (item.finished) finished++;
         if (galleryStatus != null && finished < lensJobs.size())
             galleryStatus.setText("اكتمل " + finished + " من " + lensJobs.size() + " بحث — النتائج: " + galleryCardCount);
-        if (finished == lensJobs.size()) finishBatchSearch();
+        // Do not finish while there are images waiting for their scheduled batch.
+        if (batchImageIndex >= lensJobs.size() && finished == lensJobs.size()) finishBatchSearch();
     }
 
     private void finishBatchSearch() {
