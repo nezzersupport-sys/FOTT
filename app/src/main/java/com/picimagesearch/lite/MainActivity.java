@@ -296,7 +296,7 @@ public class MainActivity extends Activity {
             LensJob job = lensJobs.get(i);
             if (!isCurrentJob(job)) continue;
             createHiddenLensSession(job);
-            final long delay = (i / 3) * 3000L;
+            final long delay = (i / 3) * 10000L;
             uiHandler.postDelayed(() -> {
                 if (isCurrentJob(job) && !job.uploadStarted) {
                     job.uploadStarted = true;
