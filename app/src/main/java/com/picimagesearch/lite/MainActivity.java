@@ -318,8 +318,8 @@ public class MainActivity extends Activity {
         status.setText(message);
     }
 
-    // Each selected image owns an independent WebView, displayed in its own
-    // diagnostic pane so parallel execution can be observed on the device.
+    // Each selected image owns an independent, hidden WebView.
+    // All extracted product cards are added to the original shared full-screen gallery.
     private void createHiddenLensSession(LensJob job) {
         WebView web = new WebView(this);
         job.webView = web;
@@ -366,13 +366,6 @@ public class MainActivity extends Activity {
     private void finishLensJob(LensJob job, String error) {
         if (job == null || job.finished) return;
         job.finished = true;
-        // Keep the finished WebView visible until the next search so the user
-        // can inspect the actual Lens page that each image reached.
-        if (job.index < lensSlotLabels.length && lensSlotLabels[job.index] != null) {
-            lensSlotLabels[job.index].setText(error == null
-                    ? "الصورة " + (job.index + 1) + " — انتهى البحث"
-                    : "الصورة " + (job.index + 1) + " — تعذر: " + error);
-        }
         if (error != null && galleryStatus != null)
             galleryStatus.setText("انتهى بحث " + (job.index + 1) + " مع تعذر جزئي: " + error);
         int finished = 0;
@@ -597,7 +590,6 @@ public class MainActivity extends Activity {
         if (mainView.getParent() instanceof android.view.ViewGroup) {
             ((android.view.ViewGroup) mainView.getParent()).removeView(mainView);
         }
-        mainView.setVisibility(View.VISIBLE);
         resultsRoot.addView(mainView,new LinearLayout.LayoutParams(-1,0,1));
         resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,1));
         resultsRoot.addView(productPanel,new LinearLayout.LayoutParams(-1,0,1));
