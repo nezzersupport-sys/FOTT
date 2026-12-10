@@ -151,6 +151,8 @@ public class MainActivity extends Activity {
                 // the final URL to remain exactly lens.google.com.
                 if (url != null && url.toLowerCase(java.util.Locale.US).contains("google.com")) {
                     CookieManager.getInstance().flush();
+                    if (batchWarmupStarted && !batchWarmupComplete)
+                        completeBatchLensWarmup(batchWarmupGeneration);
                 }
             }
         });
@@ -196,6 +198,9 @@ public class MainActivity extends Activity {
     private Uri pendingSearchImage;
     private boolean lensSessionReady = false;
     private boolean lensWarmupInProgress = false;
+    private boolean batchWarmupStarted = false;
+    private boolean batchWarmupComplete = false;
+    private int batchWarmupGeneration = -1;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private int lensPollCount = 0;
     private int stableBottomPolls = 0;
@@ -211,26 +216,99 @@ public class MainActivity extends Activity {
 
     private void search(List<Uri> images) {
         if (images == null || images.isEmpty()) return;
+
+        // Invalidate and destroy every view belonging to the previous batch.
+        batchSearchActive = false;
+        batchGeneration++;
+        for (LensJob oldJob : new ArrayList<>(lensJobs)) {
+            if (oldJob.webView != null) {
+                oldJob.webView.stopLoading();
+                if (oldJob.webView.getParent() instanceof android.view.ViewGroup)
+                    ((android.view.ViewGroup) oldJob.webView.getParent()).removeView(oldJob.webView);
+                oldJob.webView.destroy();
+                oldJob.webView = null;
+            }
+            oldJob.finished = true;
+        }
+        lensJobs.clear();
+        if (lensSessionWebView != null) lensSessionWebView.stopLoading();
+
         batchImages.clear();
         for (Uri uri : images) if (uri != null && !batchImages.contains(uri)) batchImages.add(uri);
         if (batchImages.isEmpty()) return;
+
         batchImageIndex = 0;
-        batchGeneration++;
         batchSearchActive = true;
+        batchWarmupStarted = false;
+        batchWarmupComplete = false;
         choose.setEnabled(false);
         progress.setVisibility(View.VISIBLE);
         collectedLensLinks.clear();
         displayedProductKeys.clear();
-        lensJobs.clear();
-        status.setText("جارٍ تشغيل " + batchImages.size() + " عملية بحث بالتوازي...");
+        status.setText("جارٍ تجهيز جلسة البحث...");
         createProductGallery(0);
         if (resultsRoot == null) { finishBatchSearch(); return; }
+
         final int generation = batchGeneration;
         for (int i = 0; i < batchImages.size(); i++) {
-            LensJob job = new LensJob(batchImages.get(i), i, generation);
-            lensJobs.add(job);
-            createHiddenLensSession(job);
+            lensJobs.add(new LensJob(batchImages.get(i), i, generation));
         }
+        // Clear the shared cookie jar once, warm Lens once, then launch all jobs.
+        beginBatchLensWarmup(generation);
+    }
+
+    private void beginBatchLensWarmup(int generation) {
+        if (!batchSearchActive || generation != batchGeneration || lensSessionWebView == null) {
+            failBatchLensWarmup(generation, "تعذر تهيئة جلسة Google Lens.");
+            return;
+        }
+        batchWarmupStarted = true;
+        batchWarmupGeneration = generation;
+        lensSessionWebView.stopLoading();
+        lensSessionWebView.clearCache(true);
+        lensSessionWebView.clearHistory();
+        lensSessionWebView.clearFormData();
+
+        CookieManager cookies = CookieManager.getInstance();
+        cookies.setAcceptCookie(true);
+        cookies.removeAllCookies(removed -> {
+            if (!batchSearchActive || generation != batchGeneration
+                    || generation != batchWarmupGeneration) return;
+            cookies.flush();
+            lensSessionWebView.loadUrl("https://lens.google.com/");
+            uiHandler.postDelayed(() -> completeBatchLensWarmup(generation), 5000);
+        });
+    }
+
+    private void completeBatchLensWarmup(int generation) {
+        if (!batchSearchActive || generation != batchGeneration
+                || generation != batchWarmupGeneration || batchWarmupComplete) return;
+        batchWarmupComplete = true;
+        CookieManager.getInstance().flush();
+        status.setText("جارٍ البحث في " + batchImages.size() + " صورة بالتوازي...");
+        for (LensJob job : new ArrayList<>(lensJobs)) {
+            if (isCurrentJob(job)) createHiddenLensSession(job);
+        }
+    }
+
+    private void failBatchLensWarmup(int generation, String message) {
+        if (generation != batchGeneration || !batchSearchActive) return;
+        batchSearchActive = false;
+        batchWarmupStarted = false;
+        batchWarmupComplete = false;
+        for (LensJob job : new ArrayList<>(lensJobs)) {
+            if (job.webView != null) {
+                job.webView.stopLoading();
+                if (job.webView.getParent() instanceof android.view.ViewGroup)
+                    ((android.view.ViewGroup) job.webView.getParent()).removeView(job.webView);
+                job.webView.destroy();
+                job.webView = null;
+            }
+            job.finished = true;
+        }
+        progress.setVisibility(View.GONE);
+        choose.setEnabled(true);
+        status.setText(message);
     }
 
     // Each selected image owns an independent hidden WebView and Lens page.
@@ -302,6 +380,8 @@ public class MainActivity extends Activity {
         batchSearchActive = false;
         pendingSearchImage = null;
         lensWarmupInProgress = false;
+        batchWarmupStarted = false;
+        batchWarmupComplete = false;
         lensAutoFinishStarted = true;
         progress.setVisibility(View.GONE);
         choose.setEnabled(true);
