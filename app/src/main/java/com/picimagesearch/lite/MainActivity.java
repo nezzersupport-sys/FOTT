@@ -428,7 +428,6 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (!isCurrentJob(job)) return;
                     collectedLensLinks.addAll(result.aliexpressUrls);
-                    collectedLensLinks.addAll(result.aliexpressUrls);
                     job.resultsLoaded = true;
                     if (job.webView != null) job.webView.loadUrl(result.resultsPage);
                     uiHandler.postDelayed(() -> {
@@ -663,11 +662,15 @@ public class MainActivity extends Activity {
     }
 
         private void queueLensProductCard(String productUrl, String lensImageUrl) {
-        String key=imageDedupKey(lensImageUrl);
-        if(!displayedProductKeys.add(key)) return;
-        imageLoader.execute(()->{
-            Bitmap bitmap=downloadProductImage(lensImageUrl);
-            if(bitmap!=null) runOnUiThread(()->addLensProductCard(bitmap,productUrl));
+        // Deduplicate products, not thumbnails: Lens may reuse the same CDN
+        // image URL for different product results or across parallel searches.
+        String key = canonicalAliExpressProductUrl(productUrl);
+        if (key == null || key.isEmpty())
+            key = productUrl == null ? "" : productUrl.trim().toLowerCase(java.util.Locale.US);
+        if (key.isEmpty() || !displayedProductKeys.add(key)) return;
+        imageLoader.execute(() -> {
+            Bitmap bitmap = downloadProductImage(lensImageUrl);
+            if (bitmap != null) runOnUiThread(() -> addLensProductCard(bitmap, productUrl));
         });
     }
 
