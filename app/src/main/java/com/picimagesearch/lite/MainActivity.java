@@ -42,6 +42,8 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.json.JSONArray;
@@ -68,6 +70,7 @@ public class MainActivity extends Activity {
     private int batchImagesPrepared = 0;
     private int batchGeneration = 0;
     private boolean batchSearchActive = false;
+    private final Object googleCookieLock = new Object();
 
     private final class LensJob {
         final Uri image;
@@ -78,6 +81,10 @@ public class MainActivity extends Activity {
         boolean resultsLoaded = false;
         boolean pollingStarted = false;
         boolean finished = false;
+        boolean resultNavigationStarted = false;
+        boolean resultPageStarted = false;
+        boolean resultTimeoutScheduled = false;
+        String resultPageUrl;
         byte[] uploadImageBytes;
         int pollCount = 0;
         int stableBottomPolls = 0;
@@ -375,12 +382,37 @@ public class MainActivity extends Activity {
         cookies.setAcceptThirdPartyCookies(web, true);
         web.addJavascriptInterface(new LensBridge(job), "LensResults");
         web.setWebViewClient(new WebViewClient() {
-            @Override public void onPageFinished(WebView view, String url) {
+            @Override public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 if (!isCurrentJob(job)) return;
-                if (job.uploadStarted && job.resultsLoaded && !job.pollingStarted) {
-                    job.pollingStarted = true;
-                    pollLensDom(job);
+                // Only the upload-result navigation is eligible for extraction.
+                if (job.resultNavigationStarted) job.resultPageStarted = true;
+            }
+
+            @Override public void onPageFinished(WebView view, String url) {
+                if (!isCurrentJob(job) || !job.uploadStarted || !job.resultsLoaded
+                        || !job.resultNavigationStarted || !job.resultPageStarted
+                        || job.pollingStarted) return;
+                job.pollingStarted = true;
+                if (!job.resultTimeoutScheduled) {
+                    job.resultTimeoutScheduled = true;
+                    uiHandler.postDelayed(() -> {
+                        if (isCurrentJob(job)) finishLensJob(job, null);
+                    }, 60000);
                 }
+                pollLensDom(job);
+            }
+
+            @Override public void onReceivedError(WebView view, android.webkit.WebResourceRequest request,
+                    android.webkit.WebResourceError error) {
+                if (request.isForMainFrame() && job.resultNavigationStarted && isCurrentJob(job))
+                    finishLensJob(job, "تعذر تحميل صفحة نتائج Lens");
+            }
+
+            @Override public void onReceivedHttpError(WebView view, android.webkit.WebResourceRequest request,
+                    android.webkit.WebResourceResponse response) {
+                if (request.isForMainFrame() && job.resultNavigationStarted
+                        && response.getStatusCode() >= 400 && isCurrentJob(job))
+                    finishLensJob(job, "صفحة نتائج Lens أعادت HTTP " + response.getStatusCode());
             }
         });
         web.setVisibility(View.INVISIBLE);
@@ -446,10 +478,21 @@ public class MainActivity extends Activity {
                     if (!isCurrentJob(job)) return;
                     collectedLensLinks.addAll(result.aliexpressUrls);
                     job.resultsLoaded = true;
-                    if (job.webView != null) job.webView.loadUrl(result.resultsPage);
-                    uiHandler.postDelayed(() -> {
-                        if (isCurrentJob(job)) finishLensJob(job, null);
-                    }, 60000);
+                    job.resultPageUrl = result.resultsPage;
+                    if (job.webView != null && result.resultsPage != null
+                            && !result.resultsPage.isEmpty()) {
+                        // Stop the initial Lens home navigation before opening this result.
+                        job.webView.stopLoading();
+                        job.resultNavigationStarted = true;
+                        job.webView.loadUrl(result.resultsPage);
+                        // Also guard against a result navigation that never completes.
+                        uiHandler.postDelayed(() -> {
+                            if (isCurrentJob(job) && !job.pollingStarted)
+                                finishLensJob(job, "انتهت مهلة فتح نتائج Lens");
+                        }, 60000);
+                    } else {
+                        finishLensJob(job, "لم يُرجع Google رابط نتائج صالحًا");
+                    }
                 });
             } catch (Exception e) {
                 String error = safeMessage(e);
@@ -757,6 +800,28 @@ public class MainActivity extends Activity {
 
     // Upload once per attempt, retrying transient network failures with
     // progressively longer timeouts. The prepared image bytes are reused.
+    // HttpURLConnection and WebView share Android's process-wide cookie jar.
+    // Wait for each response cookie to be committed before loading that result page.
+    private void storeGoogleResponseCookies(CookieManager cookies,
+            Map<String, List<String>> responseHeaders) throws Exception {
+        if (responseHeaders == null) return;
+        synchronized (googleCookieLock) {
+            for (Map.Entry<String, List<String>> header : responseHeaders.entrySet()) {
+                if (header.getKey() == null || !"Set-Cookie".equalsIgnoreCase(header.getKey())
+                        || header.getValue() == null) continue;
+                for (String cookie : header.getValue()) {
+                    if (cookie == null || cookie.isEmpty()) continue;
+                    CountDownLatch saved = new CountDownLatch(1);
+                    runOnUiThread(() -> cookies.setCookie("https://lens.google.com", cookie,
+                            success -> saved.countDown()));
+                    if (!saved.await(10, TimeUnit.SECONDS))
+                        throw new java.io.IOException("انتهت مهلة حفظ جلسة Google");
+                }
+            }
+            cookies.flush();
+        }
+    }
+
     private SearchResult googleLensSearch(byte[] imageBytes) throws Exception {
         if (imageBytes == null || imageBytes.length == 0) throw new Exception("الصورة غير جاهزة للرفع");
         Exception lastError = null;
@@ -804,19 +869,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> status.setText("اكتمل إرسال الصورة. ننتظر تأكيد Google لاستلامها..."));
                 int code = c.getResponseCode();
                 Map<String, List<String>> responseHeaders = c.getHeaderFields();
-                if (responseHeaders != null) {
-                    for (Map.Entry<String, List<String>> header : responseHeaders.entrySet()) {
-                        if (header.getKey() != null && "Set-Cookie".equalsIgnoreCase(header.getKey())
-                                && header.getValue() != null) {
-                            for (String cookie : header.getValue()) {
-                                if (cookie != null && !cookie.isEmpty()) {
-                                    googleCookies.setCookie("https://lens.google.com", cookie);
-                                }
-                            }
-                        }
-                    }
-                    googleCookies.flush();
-                }
+                storeGoogleResponseCookies(googleCookies, responseHeaders);
                 if (code == 408 || code == 429 || code >= 500) {
                     throw new java.io.IOException("Google Lens HTTP " + code);
                 }
