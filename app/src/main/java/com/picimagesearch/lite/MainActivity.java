@@ -75,6 +75,7 @@ public class MainActivity extends Activity {
         WebView webView;
         boolean uploadStarted = false;
         boolean resultsLoaded = false;
+        boolean pollingStarted = false;
         boolean finished = false;
         int pollCount = 0;
         int stableBottomPolls = 0;
@@ -256,7 +257,8 @@ public class MainActivity extends Activity {
                     job.uploadStarted = true;
                     cookies.flush();
                     startLensUpload(job);
-                } else if (job.uploadStarted && job.resultsLoaded) {
+                } else if (job.uploadStarted && job.resultsLoaded && !job.pollingStarted) {
+                    job.pollingStarted = true;
                     pollLensDom(job);
                 }
             }
@@ -339,6 +341,7 @@ public class MainActivity extends Activity {
                 SearchResult result = googleLensSearch(job.image);
                 runOnUiThread(() -> {
                     if (!isCurrentJob(job)) return;
+                    collectedLensLinks.addAll(result.aliexpressUrls);
                     collectedLensLinks.addAll(result.aliexpressUrls);
                     job.resultsLoaded = true;
                     if (job.webView != null) job.webView.loadUrl(result.resultsPage);
