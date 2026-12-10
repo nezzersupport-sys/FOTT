@@ -48,7 +48,7 @@ import org.json.JSONArray;
 
 public class MainActivity extends Activity {
     private static final int PICK_IMAGE = 41;
-    private final ExecutorService worker = Executors.newFixedThreadPool(4);
+    private final ExecutorService worker = Executors.newCachedThreadPool();
     private final ExecutorService imageLoader = Executors.newFixedThreadPool(2);
     private TextView status;
     private Button choose;
