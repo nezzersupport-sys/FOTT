@@ -58,9 +58,6 @@ public class MainActivity extends Activity {
     private WebView productWebView;
     private WebView validatorWebView;
     private LinearLayout resultsRoot, galleryPanel, productPanel, galleryGrid, currentGalleryRow;
-    private LinearLayout debugGrid;
-    private final FrameLayout[] lensSlots = new FrameLayout[3];
-    private final TextView[] lensSlotLabels = new TextView[3];
     private TextView galleryStatus;
     private int galleryCardCount = 0;
     private boolean galleryDisplayed = false;
