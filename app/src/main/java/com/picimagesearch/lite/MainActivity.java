@@ -150,7 +150,7 @@ public class MainActivity extends Activity {
                 // Google may redirect to another Google host; do not require
                 // the final URL to remain exactly lens.google.com.
                 if (url != null && url.toLowerCase(java.util.Locale.US).contains("google.com")) {
-                    completeLensSessionWarmup();
+                    CookieManager.getInstance().flush();
                 }
             }
         });
@@ -309,16 +309,6 @@ public class MainActivity extends Activity {
         if (galleryStatus != null)
             galleryStatus.setText("اكتمل البحث في " + batchImages.size() + " صورة — النتائج: " + galleryCardCount);
         status.setText("اكتمل البحث في جميع الصور.");
-    }
-
-    private void completeLensSessionWarmup() {
-        if (pendingSearchImage == null || lensSessionReady || !lensWarmupInProgress) return;
-        lensWarmupInProgress = false;
-        CookieManager.getInstance().flush();
-        lensSessionReady = true;
-        Uri image = pendingSearchImage;
-        pendingSearchImage = null;
-        startLensUpload(image);
     }
 
     private void failLensSessionWarmup(String message) {
