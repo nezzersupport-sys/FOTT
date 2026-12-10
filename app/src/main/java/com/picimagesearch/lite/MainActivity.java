@@ -65,6 +65,7 @@ public class MainActivity extends Activity {
     private final ArrayList<Uri> batchImages = new ArrayList<>();
     private final ArrayList<LensJob> lensJobs = new ArrayList<>();
     private int batchImageIndex = 0;
+    private int batchImagesPrepared = 0;
     private int batchGeneration = 0;
     private boolean batchSearchActive = false;
 
@@ -77,6 +78,7 @@ public class MainActivity extends Activity {
         boolean resultsLoaded = false;
         boolean pollingStarted = false;
         boolean finished = false;
+        byte[] uploadImageBytes;
         int pollCount = 0;
         int stableBottomPolls = 0;
         int lastHeight = -1;
@@ -239,6 +241,7 @@ public class MainActivity extends Activity {
         if (batchImages.isEmpty()) return;
 
         batchImageIndex = 0;
+        batchImagesPrepared = 0;
         batchSearchActive = true;
         batchWarmupStarted = false;
         batchWarmupComplete = false;
@@ -254,8 +257,34 @@ public class MainActivity extends Activity {
         for (int i = 0; i < batchImages.size(); i++) {
             lensJobs.add(new LensJob(batchImages.get(i), i, generation));
         }
-        // Clear the shared cookie jar once, warm Lens once, then launch all jobs.
-        beginBatchLensWarmup(generation);
+        // Prepare and retain every selected image locally before any timed upload begins.
+        prepareBatchImages(generation);
+    }
+
+    private void prepareBatchImages(int generation) {
+        for (LensJob job : lensJobs) {
+            worker.execute(() -> {
+                byte[] prepared = null;
+                String error = null;
+                try {
+                    prepared = makeUploadImage(job.image);
+                } catch (Exception e) {
+                    error = safeMessage(e);
+                }
+                final byte[] bytes = prepared;
+                final String preparationError = error;
+                runOnUiThread(() -> {
+                    if (!isCurrentJob(job)) return;
+                    if (bytes != null) job.uploadImageBytes = bytes;
+                    else finishLensJob(job, "تعذر تجهيز الصورة: " + preparationError);
+                    batchImagesPrepared++;
+                    if (batchImagesPrepared >= lensJobs.size()) {
+                        // Warm Lens only after every selected image has been prepared.
+                        beginBatchLensWarmup(generation);
+                    }
+                });
+            });
+        }
     }
 
     private void beginBatchLensWarmup(int generation) {
@@ -296,6 +325,7 @@ public class MainActivity extends Activity {
             LensJob job = lensJobs.get(i);
             if (!isCurrentJob(job)) continue;
             createHiddenLensSession(job);
+            if (job.finished || job.uploadImageBytes == null) continue;
             final long delay = (i / 3) * 10000L;
             uiHandler.postDelayed(() -> {
                 if (isCurrentJob(job) && !job.uploadStarted) {
@@ -304,6 +334,9 @@ public class MainActivity extends Activity {
                 }
             }, delay);
         }
+        boolean allFinished = true;
+        for (LensJob job : lensJobs) if (!job.finished) { allFinished = false; break; }
+        if (allFinished) finishBatchSearch();
     }
 
     private void failBatchLensWarmup(int generation, String message) {
@@ -408,7 +441,7 @@ public class MainActivity extends Activity {
         CookieManager.getInstance().flush();
         worker.execute(() -> {
             try {
-                SearchResult result = googleLensSearch(job.image);
+                SearchResult result = googleLensSearch(job.uploadImageBytes);
                 runOnUiThread(() -> {
                     if (!isCurrentJob(job)) return;
                     collectedLensLinks.addAll(result.aliexpressUrls);
@@ -724,8 +757,8 @@ public class MainActivity extends Activity {
 
     // Upload once per attempt, retrying transient network failures with
     // progressively longer timeouts. The prepared image bytes are reused.
-    private SearchResult googleLensSearch(Uri image) throws Exception {
-        byte[] imageBytes = makeUploadImage(image);
+    private SearchResult googleLensSearch(byte[] imageBytes) throws Exception {
+        if (imageBytes == null || imageBytes.length == 0) throw new Exception("الصورة غير جاهزة للرفع");
         Exception lastError = null;
         for (int attempt = 1; attempt <= 3; attempt++) {
             HttpURLConnection c = null;
