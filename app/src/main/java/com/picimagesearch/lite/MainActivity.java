@@ -432,7 +432,7 @@ public class MainActivity extends Activity {
                     if (job.webView != null) job.webView.loadUrl(result.resultsPage);
                     uiHandler.postDelayed(() -> {
                         if (isCurrentJob(job)) finishLensJob(job, null);
-                    }, 30000);
+                    }, 60000);
                 });
             } catch (Exception e) {
                 String error = safeMessage(e);
