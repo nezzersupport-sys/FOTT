@@ -200,6 +200,7 @@ public class MainActivity extends Activity {
     private boolean lensWarmupInProgress = false;
     private boolean batchWarmupStarted = false;
     private boolean batchWarmupComplete = false;
+    private boolean batchCookiesCleared = false;
     private int batchWarmupGeneration = -1;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private int lensPollCount = 0;
@@ -263,6 +264,8 @@ public class MainActivity extends Activity {
             return;
         }
         batchWarmupStarted = true;
+        batchWarmupComplete = false;
+        batchCookiesCleared = false;
         batchWarmupGeneration = generation;
         lensSessionWebView.stopLoading();
         lensSessionWebView.clearCache(true);
@@ -275,6 +278,7 @@ public class MainActivity extends Activity {
             if (!batchSearchActive || generation != batchGeneration
                     || generation != batchWarmupGeneration) return;
             cookies.flush();
+            batchCookiesCleared = true;
             lensSessionWebView.loadUrl("https://lens.google.com/");
             uiHandler.postDelayed(() -> completeBatchLensWarmup(generation), 5000);
         });
@@ -282,7 +286,7 @@ public class MainActivity extends Activity {
 
     private void completeBatchLensWarmup(int generation) {
         if (!batchSearchActive || generation != batchGeneration
-                || generation != batchWarmupGeneration || batchWarmupComplete) return;
+                || generation != batchWarmupGeneration || !batchCookiesCleared || batchWarmupComplete) return;
         batchWarmupComplete = true;
         CookieManager.getInstance().flush();
         status.setText("جارٍ البحث في " + batchImages.size() + " صورة بالتوازي...");
@@ -382,6 +386,7 @@ public class MainActivity extends Activity {
         lensWarmupInProgress = false;
         batchWarmupStarted = false;
         batchWarmupComplete = false;
+        batchCookiesCleared = false;
         lensAutoFinishStarted = true;
         progress.setVisibility(View.GONE);
         choose.setEnabled(true);
