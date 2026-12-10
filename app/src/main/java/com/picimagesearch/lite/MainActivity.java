@@ -62,6 +62,10 @@ public class MainActivity extends Activity {
     private int galleryCardCount = 0;
     private boolean galleryDisplayed = false;
     private final Set<String> displayedProductKeys = new LinkedHashSet<>();
+    private final ArrayList<Uri> batchImages = new ArrayList<>();
+    private int batchImageIndex = 0;
+    private int batchGeneration = 0;
+    private boolean batchSearchActive = false;
     private ValueCallback<Uri[]> lensFileCallback;
 
     @Override public void onCreate(Bundle state) {
@@ -89,7 +93,7 @@ public class MainActivity extends Activity {
         root.addView(intro, ip);
 
         choose = new Button(this);
-        choose.setText("اختيار صورة والبحث");
+        choose.setText("اختيار صور والبحث");
         LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-1, -2);
         cp.topMargin = 28;
         root.addView(choose, cp);
@@ -141,14 +145,31 @@ public class MainActivity extends Activity {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.setType("image/*");
         i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         startActivityForResult(i, PICK_IMAGE);
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == PICK_IMAGE && resultCode == RESULT_OK && data != null) {
-            selectedImage = data.getData();
-            if (selectedImage != null) search(selectedImage);
+            ArrayList<Uri> chosen = new ArrayList<>();
+            if (data.getClipData() != null) {
+                android.content.ClipData clip = data.getClipData();
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri uri = clip.getItemAt(i).getUri();
+                    if (uri != null && !chosen.contains(uri)) chosen.add(uri);
+                }
+            } else if (data.getData() != null) {
+                chosen.add(data.getData());
+            }
+            if (!chosen.isEmpty()) {
+                int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                for (Uri uri : chosen) {
+                    try { getContentResolver().takePersistableUriPermission(uri, flags & Intent.FLAG_GRANT_READ_URI_PERMISSION); }
+                    catch (Exception ignored) { }
+                }
+                search(chosen);
+            }
         }
     }
 
@@ -165,47 +186,88 @@ public class MainActivity extends Activity {
     private final Set<String> collectedLensLinks = new LinkedHashSet<>();
 
     private void search(Uri image) {
-        selectedImage = image;
+        ArrayList<Uri> one = new ArrayList<>();
+        one.add(image);
+        search(one);
+    }
+
+    private void search(List<Uri> images) {
+        if (images == null || images.isEmpty()) return;
+        batchImages.clear();
+        for (Uri uri : images) if (uri != null && !batchImages.contains(uri)) batchImages.add(uri);
+        if (batchImages.isEmpty()) return;
+        batchImageIndex = 0;
+        batchGeneration++;
+        batchSearchActive = true;
         choose.setEnabled(false);
         progress.setVisibility(View.VISIBLE);
         collectedLensLinks.clear();
         displayedProductKeys.clear();
+        status.setText("جارٍ تجهيز " + batchImages.size() + " صورة للبحث...");
+        createProductGallery(0);
+        startNextBatchImage();
+    }
 
-        // Treat every search as a fresh install: discard the previous Lens
-        // session and its cookies before starting the five-second warmup.
-        pendingSearchImage = image;
-        lensSessionReady = false;
-        lensWarmupInProgress = false;
-        status.setText("جارٍ حذف جلسة البحث السابقة وتهيئة Google Lens من جديد...");
-
-        if (lensSessionWebView == null) {
-            pendingSearchImage = null;
-            showUploadFailure("تعذرت تهيئة جلسة Google Lens. أعد فتح التطبيق.");
+    // Searches are deliberately serialized: each image gets a fresh Lens session,
+    // while all result cards are accumulated in the same gallery.
+    private void startNextBatchImage() {
+        if (!batchSearchActive) return;
+        if (batchImageIndex >= batchImages.size()) {
+            finishBatchSearch();
             return;
         }
-
+        selectedImage = batchImages.get(batchImageIndex);
+        pendingSearchImage = selectedImage;
+        lensSessionReady = false;
+        lensWarmupInProgress = false;
+        lensAutoFinishStarted = true;
+        if (backgroundLensView != null) {
+            backgroundLensView.stopLoading();
+            backgroundLensView.destroy();
+            backgroundLensView = null;
+        }
+        status.setText("جارٍ البحث بالصورة " + (batchImageIndex + 1) + " من " + batchImages.size() + "...");
+        if (lensSessionWebView == null) {
+            pendingSearchImage = null;
+            finishBatchSearch();
+            return;
+        }
         lensSessionWebView.stopLoading();
         lensSessionWebView.clearCache(true);
         lensSessionWebView.clearHistory();
         lensSessionWebView.clearFormData();
-
         CookieManager cookieManager = CookieManager.getInstance();
         cookieManager.setAcceptCookie(true);
         cookieManager.removeAllCookies(removed -> {
-            // Ignore a late cookie-clear callback if this search was cancelled/replaced.
-            if (pendingSearchImage == null) return;
+            if (!batchSearchActive || pendingSearchImage == null) return;
             cookieManager.flush();
             lensWarmupInProgress = true;
-            status.setText("جارٍ تهيئة جلسة Google Lens الجديدة...");
             lensSessionWebView.loadUrl("https://lens.google.com/");
-
-            // Wait up to five seconds, then upload even if Lens is still loading.
+            final int generation = batchGeneration;
             uiHandler.postDelayed(() -> {
-                if (pendingSearchImage != null && lensWarmupInProgress) {
-                    completeLensSessionWarmup();
-                }
+                if (generation == batchGeneration && batchSearchActive
+                        && pendingSearchImage != null && lensWarmupInProgress) completeLensSessionWarmup();
             }, 5000);
         });
+    }
+
+    private void finishBatchSearch() {
+        batchSearchActive = false;
+        pendingSearchImage = null;
+        lensWarmupInProgress = false;
+        lensAutoFinishStarted = true;
+        if (backgroundLensView != null) {
+            backgroundLensView.stopLoading();
+            backgroundLensView.destroy();
+            backgroundLensView = null;
+        }
+        progress.setVisibility(View.GONE);
+        choose.setEnabled(true);
+        revealProductGallery();
+        if (galleryStatus != null) {
+            galleryStatus.setText("اكتمل البحث في " + batchImages.size() + " صورة — النتائج: " + galleryCardCount);
+        }
+        status.setText("اكتمل البحث في جميع الصور.");
     }
 
     private void completeLensSessionWarmup() {
@@ -233,15 +295,25 @@ public class MainActivity extends Activity {
 
     private void startLensUpload(Uri image) {
         CookieManager.getInstance().flush();
-        status.setText("تم تجهيز جلسة Google Lens. جارٍ رفع الصورة...");
+        final int generation = batchGeneration;
+        final int imageIndex = batchImageIndex;
         worker.execute(() -> {
             try {
                 SearchResult result = googleLensSearch(image);
                 collectedLensLinks.addAll(result.aliexpressUrls);
-                runOnUiThread(() -> loadLensResultsInBackground(result.resultsPage));
+                runOnUiThread(() -> {
+                    if (batchSearchActive && generation == batchGeneration && imageIndex == batchImageIndex)
+                        loadLensResultsInBackground(result.resultsPage);
+                });
             } catch (Exception e) {
                 String error = safeMessage(e);
-                runOnUiThread(() -> showUploadFailure("تعذر إكمال البحث: " + error));
+                runOnUiThread(() -> {
+                    if (batchSearchActive && generation == batchGeneration && imageIndex == batchImageIndex) {
+                        galleryStatus.setText("تعذر البحث بالصورة " + (imageIndex + 1) + ": " + error);
+                        batchImageIndex++;
+                        startNextBatchImage();
+                    }
+                });
             }
         });
     }
@@ -284,8 +356,12 @@ public class MainActivity extends Activity {
         stableBottomPolls = 0;
         lastLensHeight = -1;
         lensAutoFinishStarted = false;
-        createProductGallery(0);
+        if (galleryPanel == null || resultsRoot == null) createProductGallery(0);
         updateGalleryStatusCounter();
+        if (backgroundLensView != null) {
+            backgroundLensView.stopLoading();
+            backgroundLensView.destroy();
+        }
         backgroundLensView = new WebView(this);
         backgroundLensView.setVisibility(View.INVISIBLE);
         backgroundLensView.setAlpha(0f);
@@ -306,6 +382,20 @@ public class MainActivity extends Activity {
         });
         resultsRoot.addView(backgroundLensView, new LinearLayout.LayoutParams(1, 1));
         backgroundLensView.loadUrl(resultUrl);
+        final int generation = batchGeneration;
+        final int imageIndex = batchImageIndex;
+        uiHandler.postDelayed(() -> {
+            if (batchSearchActive && generation == batchGeneration && imageIndex == batchImageIndex) {
+                lensAutoFinishStarted = true;
+                if (backgroundLensView != null) {
+                    backgroundLensView.stopLoading();
+                    backgroundLensView.destroy();
+                    backgroundLensView = null;
+                }
+                batchImageIndex++;
+                startNextBatchImage();
+            }
+        }, 22000);
     }
 
         // Automatically scroll the Lens result document and harvest each newly
@@ -401,6 +491,10 @@ public class MainActivity extends Activity {
         Button newSearch=new Button(this);
         newSearch.setText("البحث عن صورة أخرى");
         newSearch.setOnClickListener(v->{
+            batchSearchActive = false;
+            batchImages.clear();
+            pendingSearchImage = null;
+            batchGeneration++;
             lensAutoFinishStarted=true;
             if(backgroundLensView!=null){backgroundLensView.stopLoading();backgroundLensView.destroy();backgroundLensView=null;}
             mainView.setVisibility(View.VISIBLE);
@@ -442,12 +536,23 @@ public class MainActivity extends Activity {
     }
 
         private void queueLensProductCard(String productUrl, String lensImageUrl) {
-        String key=productUrl+"|"+lensImageUrl;
+        String key=imageDedupKey(lensImageUrl);
         if(!displayedProductKeys.add(key)) return;
         imageLoader.execute(()->{
             Bitmap bitmap=downloadProductImage(lensImageUrl);
             if(bitmap!=null) runOnUiThread(()->addLensProductCard(bitmap,productUrl));
         });
+    }
+
+    private String imageDedupKey(String imageUrl) {
+        try {
+            URI uri = new URI(imageUrl);
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(java.util.Locale.US);
+            String path = uri.getPath() == null ? imageUrl : uri.getPath();
+            return host + path.toLowerCase(java.util.Locale.US);
+        } catch (Exception ignored) {
+            return imageUrl == null ? "" : imageUrl.split("\\?")[0];
+        }
     }
 
     private void revealProductGallery() {
