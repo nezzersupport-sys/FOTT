@@ -1,0 +1,31 @@
+name: Unzip Nezzer Files
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unzip-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Unzip (Excluding .github) and Push
+        run: |
+          # فك الضغط مع استبعاد مجلد .github
+          unzip -o nezer.zip -x ".github/*"
+          
+          # حذف ملف الزيب الأصلي بعد فك الضغط
+          rm nezer.zip
+          
+          # إعدادات الـ Git
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          
+          # إضافة الملفات الجديدة ورفعها
+          git add -A
+          git commit -m "تم فك الضغط (باستثناء .github) وحذف ملف الزيب" || echo "لا توجد تغييرات"
+          git push
