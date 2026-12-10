@@ -2,7 +2,7 @@ name: Build Android APK
 # Build on each prototype update
 on:
   push:
-    branches: [ android-prototype ]
+    branches: [ main, android-prototype ]
   workflow_dispatch:
 permissions:
   contents: read
