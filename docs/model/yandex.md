@@ -1,3 +1,0 @@
-# Yandex
-
-::: PicImageSearch.model.yandex

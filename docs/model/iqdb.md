@@ -1,3 +1,0 @@
-# IQDB
-
-::: PicImageSearch.model.iqdb

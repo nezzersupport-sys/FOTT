@@ -1,3 +1,0 @@
-# Lenso
-
-::: PicImageSearch.engines.lenso

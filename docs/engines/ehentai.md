@@ -1,3 +1,0 @@
-# EHentai
-
-::: PicImageSearch.engines.ehentai

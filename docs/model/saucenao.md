@@ -1,3 +1,0 @@
-# SauceNAO
-
-::: PicImageSearch.model.saucenao

@@ -1,3 +1,0 @@
-# Lenso
-
-::: PicImageSearch.model.lenso

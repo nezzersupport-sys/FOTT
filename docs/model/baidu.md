@@ -1,3 +1,0 @@
-# Baidu
-
-::: PicImageSearch.model.baidu

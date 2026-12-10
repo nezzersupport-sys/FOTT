@@ -1,3 +1,0 @@
-# Tineye
-
-::: PicImageSearch.engines.tineye

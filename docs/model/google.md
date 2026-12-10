@@ -1,3 +1,0 @@
-# Google
-
-::: PicImageSearch.model.google

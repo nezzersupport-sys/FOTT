@@ -1,3 +1,0 @@
-# Bing
-
-::: PicImageSearch.model.bing

@@ -1,3 +1,0 @@
-# TraceMoe
-
-::: PicImageSearch.engines.tracemoe

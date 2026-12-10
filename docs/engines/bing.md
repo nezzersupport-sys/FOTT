@@ -1,3 +1,0 @@
-# Bing
-
-::: PicImageSearch.engines.bing

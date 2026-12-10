@@ -1,3 +1,0 @@
-# Baidu
-
-::: PicImageSearch.engines.baidu

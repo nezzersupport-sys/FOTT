@@ -1,3 +1,0 @@
-# Copyseeker
-
-::: PicImageSearch.engines.copyseeker
