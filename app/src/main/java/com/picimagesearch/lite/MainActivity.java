@@ -58,6 +58,9 @@ public class MainActivity extends Activity {
     private WebView productWebView;
     private WebView validatorWebView;
     private LinearLayout resultsRoot, galleryPanel, productPanel, galleryGrid, currentGalleryRow;
+    private LinearLayout debugGrid;
+    private final FrameLayout[] lensSlots = new FrameLayout[3];
+    private final TextView[] lensSlotLabels = new TextView[3];
     private TextView galleryStatus;
     private int galleryCardCount = 0;
     private boolean galleryDisplayed = false;
@@ -315,13 +318,13 @@ public class MainActivity extends Activity {
         status.setText(message);
     }
 
-    // Each selected image owns an independent hidden WebView and Lens page.
-    // All jobs are started immediately; result cards flow into the shared gallery.
+    // Each selected image owns an independent WebView, displayed in its own
+    // diagnostic pane so parallel execution can be observed on the device.
     private void createHiddenLensSession(LensJob job) {
         WebView web = new WebView(this);
         job.webView = web;
-        web.setVisibility(View.INVISIBLE);
-        web.setAlpha(0f);
+        web.setVisibility(job.index < 3 ? View.VISIBLE : View.INVISIBLE);
+        web.setAlpha(job.index < 3 ? 1f : 0f);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -345,7 +348,15 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        resultsRoot.addView(web, new LinearLayout.LayoutParams(1, 1));
+        if (job.index < lensSlots.length && lensSlots[job.index] != null) {
+            FrameLayout slot = lensSlots[job.index];
+            slot.removeAllViews();
+            slot.addView(web, new FrameLayout.LayoutParams(-1, -1));
+            if (lensSlotLabels[job.index] != null)
+                lensSlotLabels[job.index].setText("الصورة " + (job.index + 1) + " — جارٍ فتح Google Lens");
+        } else {
+            resultsRoot.addView(web, new LinearLayout.LayoutParams(1, 1));
+        }
         web.loadUrl("https://lens.google.com/");
         uiHandler.postDelayed(() -> {
             if (isCurrentJob(job) && !job.uploadStarted) {
@@ -363,12 +374,12 @@ public class MainActivity extends Activity {
     private void finishLensJob(LensJob job, String error) {
         if (job == null || job.finished) return;
         job.finished = true;
-        if (job.webView != null) {
-            job.webView.stopLoading();
-            if (job.webView.getParent() instanceof android.view.ViewGroup)
-                ((android.view.ViewGroup) job.webView.getParent()).removeView(job.webView);
-            job.webView.destroy();
-            job.webView = null;
+        // Keep the finished WebView visible until the next search so the user
+        // can inspect the actual Lens page that each image reached.
+        if (job.index < lensSlotLabels.length && lensSlotLabels[job.index] != null) {
+            lensSlotLabels[job.index].setText(error == null
+                    ? "الصورة " + (job.index + 1) + " — انتهى البحث"
+                    : "الصورة " + (job.index + 1) + " — تعذر: " + error);
         }
         if (error != null && galleryStatus != null)
             galleryStatus.setText("انتهى بحث " + (job.index + 1) + " مع تعذر جزئي: " + error);
@@ -533,9 +544,16 @@ public class MainActivity extends Activity {
         resultsRoot = new LinearLayout(this);
         resultsRoot.setOrientation(LinearLayout.VERTICAL);
         resultsRoot.setBackgroundColor(0xFFF5F6F8);
+        debugGrid = new LinearLayout(this);
+        debugGrid.setOrientation(LinearLayout.VERTICAL);
+        debugGrid.setBackgroundColor(0xFFE6EAF0);
+        for (int i = 0; i < lensSlots.length; i++) {
+            lensSlots[i] = null;
+            lensSlotLabels[i] = null;
+        }
         galleryPanel = new LinearLayout(this);
         galleryPanel.setOrientation(LinearLayout.VERTICAL);
-        galleryPanel.setVisibility(View.GONE);
+        galleryPanel.setVisibility(View.VISIBLE);
         galleryPanel.setPadding(dp(3), dp(12), dp(3), dp(12));
         TextView heading = new TextView(this);
         heading.setText("نتائج المنتجات");
@@ -595,9 +613,41 @@ public class MainActivity extends Activity {
         if (mainView.getParent() instanceof android.view.ViewGroup) {
             ((android.view.ViewGroup) mainView.getParent()).removeView(mainView);
         }
-        resultsRoot.addView(mainView,new LinearLayout.LayoutParams(-1,0,1));
-        resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,1));
-        resultsRoot.addView(productPanel,new LinearLayout.LayoutParams(-1,0,1));
+        mainView.setVisibility(View.GONE);
+
+        // 2x2 diagnostic layout: three live Lens WebViews and one shared results gallery.
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout bottomRow = new LinearLayout(this);
+        bottomRow.setOrientation(LinearLayout.HORIZONTAL);
+        debugGrid.addView(topRow, new LinearLayout.LayoutParams(-1, 0, 1f));
+        debugGrid.addView(bottomRow, new LinearLayout.LayoutParams(-1, 0, 1f));
+        for (int i = 0; i < 3; i++) {
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setBackgroundColor(0xFFFFFFFF);
+            TextView label = new TextView(this);
+            label.setText("الصورة " + (i + 1) + " — بانتظار بدء البحث");
+            label.setTextSize(11);
+            label.setTextColor(0xFF263247);
+            label.setGravity(Gravity.CENTER);
+            label.setPadding(dp(2), dp(3), dp(2), dp(3));
+            cell.addView(label, new LinearLayout.LayoutParams(-1, -2));
+            FrameLayout slot = new FrameLayout(this);
+            slot.setBackgroundColor(0xFFE8EBF0);
+            cell.addView(slot, new LinearLayout.LayoutParams(-1, 0, 1f));
+            lensSlots[i] = slot;
+            lensSlotLabels[i] = label;
+            LinearLayout.LayoutParams cellParams = new LinearLayout.LayoutParams(0, -1, 1f);
+            cellParams.setMargins(dp(1), dp(1), dp(1), dp(1));
+            if (i < 2) topRow.addView(cell, cellParams);
+            else bottomRow.addView(cell, cellParams);
+        }
+        LinearLayout.LayoutParams galleryParams = new LinearLayout.LayoutParams(0, -1, 1f);
+        galleryParams.setMargins(dp(1), dp(1), dp(1), dp(1));
+        bottomRow.addView(galleryPanel, galleryParams);
+        resultsRoot.addView(debugGrid, new LinearLayout.LayoutParams(-1, 0, 1f));
+        resultsRoot.addView(productPanel, new LinearLayout.LayoutParams(-1, -1));
         setContentView(resultsRoot);
     }
 
@@ -633,13 +683,10 @@ public class MainActivity extends Activity {
     }
 
     private void revealProductGallery() {
-        if (galleryDisplayed || galleryPanel == null || mainView == null) return;
+        // The results gallery permanently occupies the fourth diagnostic pane.
         galleryDisplayed = true;
-        mainView.setVisibility(View.GONE);
-        galleryPanel.setVisibility(View.VISIBLE);
-        if (galleryStatus != null) {
-            updateGalleryStatusCounter();
-        }
+        if (galleryPanel != null) galleryPanel.setVisibility(View.VISIBLE);
+        if (galleryStatus != null) updateGalleryStatusCounter();
     }
 
     private void addLensProductCard(Bitmap bitmap,String url) {
