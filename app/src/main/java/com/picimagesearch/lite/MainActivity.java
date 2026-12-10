@@ -1,0 +1,1117 @@
+package com.picimagesearch.lite;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.ImageView;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.webkit.WebChromeClient;
+import android.webkit.ValueCallback;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebSettings;
+import android.webkit.CookieManager;
+import android.graphics.Typeface;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashSet;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.json.JSONArray;
+
+public class MainActivity extends Activity {
+    private static final int PICK_IMAGE = 41;
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService imageLoader = Executors.newFixedThreadPool(2);
+    private TextView status;
+    private Button choose;
+    private ProgressBar progress;
+    private Uri selectedImage;
+    private View mainView;
+    private WebView productWebView;
+    private WebView validatorWebView;
+    private LinearLayout resultsRoot, galleryPanel, productPanel, galleryGrid, currentGalleryRow;
+    private TextView galleryStatus;
+    private int galleryCardCount = 0;
+    private boolean galleryDisplayed = false;
+    private final Set<String> displayedProductKeys = new LinkedHashSet<>();
+    private ValueCallback<Uri[]> lensFileCallback;
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(28, 36, 28, 24);
+        root.setGravity(Gravity.CENTER_HORIZONTAL);
+        root.setBackgroundColor(0xFFF7F8FA);
+
+        TextView title = new TextView(this);
+        title.setText("Image Product Finder");
+        title.setTextSize(25);
+        title.setTypeface(null, Typeface.BOLD);
+        title.setTextColor(0xFF172033);
+        root.addView(title);
+
+        TextView intro = new TextView(this);
+        intro.setText("ابحث بالصورة باستخدام Google Lens واعرض نتائج البحث كاملة.");
+        intro.setTextSize(16);
+        intro.setTextColor(0xFF465064);
+        intro.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(-1, -2);
+        ip.topMargin = 18;
+        root.addView(intro, ip);
+
+        choose = new Button(this);
+        choose.setText("اختيار صورة والبحث");
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-1, -2);
+        cp.topMargin = 28;
+        root.addView(choose, cp);
+        choose.setOnClickListener(v -> pickImage());
+
+        progress = new ProgressBar(this);
+        progress.setVisibility(View.GONE);
+        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(-2, -2);
+        pp.topMargin = 22;
+        root.addView(progress, pp);
+
+        status = new TextView(this);
+        status.setText("اختر صورة منتج للبدء.");
+        status.setTextSize(15);
+        status.setTextColor(0xFF263247);
+        status.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(-1, -2);
+        sp.topMargin = 22;
+        root.addView(status, sp);
+        mainView = root;
+        setContentView(root);
+
+        // Warm up Google's Lens origin in a persistent WebView first.
+        // WebView owns the durable cookie jar used by subsequent upload requests.
+        lensSessionWebView = new WebView(this);
+        lensSessionWebView.setAlpha(0.01f);
+        lensSessionWebView.getSettings().setJavaScriptEnabled(true);
+        lensSessionWebView.getSettings().setDomStorageEnabled(true);
+        lensSessionWebView.getSettings().setUserAgentString(
+                "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36");
+        CookieManager.getInstance().setAcceptCookie(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(lensSessionWebView, true);
+        root.addView(lensSessionWebView, new LinearLayout.LayoutParams(1, 1));
+        lensSessionWebView.setWebViewClient(new WebViewClient() {
+            @Override public void onPageFinished(WebView view, String url) {
+                // Google may redirect to another Google host; do not require
+                // the final URL to remain exactly lens.google.com.
+                if (url != null && url.toLowerCase(java.util.Locale.US).contains("google.com")) {
+                    completeLensSessionWarmup();
+                }
+            }
+        });
+        // A fresh Lens session is created for every image search.
+        lensSessionReady = false;
+        // Session initialization is deferred until the user selects an image.
+    }
+
+    private void pickImage() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.setType("image/*");
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        startActivityForResult(i, PICK_IMAGE);
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == PICK_IMAGE && resultCode == RESULT_OK && data != null) {
+            selectedImage = data.getData();
+            if (selectedImage != null) search(selectedImage);
+        }
+    }
+
+    private WebView backgroundLensView;
+    private WebView lensSessionWebView;
+    private Uri pendingSearchImage;
+    private boolean lensSessionReady = false;
+    private boolean lensWarmupInProgress = false;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private int lensPollCount = 0;
+    private int stableBottomPolls = 0;
+    private int lastLensHeight = -1;
+    private boolean lensAutoFinishStarted = false;
+    private final Set<String> collectedLensLinks = new LinkedHashSet<>();
+
+    private void search(Uri image) {
+        selectedImage = image;
+        choose.setEnabled(false);
+        progress.setVisibility(View.VISIBLE);
+        collectedLensLinks.clear();
+        displayedProductKeys.clear();
+
+        // Treat every search as a fresh install: discard the previous Lens
+        // session and its cookies before starting the five-second warmup.
+        pendingSearchImage = image;
+        lensSessionReady = false;
+        lensWarmupInProgress = false;
+        status.setText("جارٍ حذف جلسة البحث السابقة وتهيئة Google Lens من جديد...");
+
+        if (lensSessionWebView == null) {
+            pendingSearchImage = null;
+            showUploadFailure("تعذرت تهيئة جلسة Google Lens. أعد فتح التطبيق.");
+            return;
+        }
+
+        lensSessionWebView.stopLoading();
+        lensSessionWebView.clearCache(true);
+        lensSessionWebView.clearHistory();
+        lensSessionWebView.clearFormData();
+
+        CookieManager cookieManager = CookieManager.getInstance();
+        cookieManager.setAcceptCookie(true);
+        cookieManager.removeAllCookies(removed -> {
+            // Ignore a late cookie-clear callback if this search was cancelled/replaced.
+            if (pendingSearchImage == null) return;
+            cookieManager.flush();
+            lensWarmupInProgress = true;
+            status.setText("جارٍ تهيئة جلسة Google Lens الجديدة...");
+            lensSessionWebView.loadUrl("https://lens.google.com/");
+
+            // Wait up to five seconds, then upload even if Lens is still loading.
+            uiHandler.postDelayed(() -> {
+                if (pendingSearchImage != null && lensWarmupInProgress) {
+                    completeLensSessionWarmup();
+                }
+            }, 5000);
+        });
+    }
+
+    private void completeLensSessionWarmup() {
+        if (pendingSearchImage == null || lensSessionReady || !lensWarmupInProgress) return;
+        lensWarmupInProgress = false;
+        CookieManager.getInstance().flush();
+        lensSessionReady = true;
+        Uri image = pendingSearchImage;
+        pendingSearchImage = null;
+        startLensUpload(image);
+    }
+
+    private void failLensSessionWarmup(String message) {
+        if (pendingSearchImage == null || lensSessionReady) return;
+        pendingSearchImage = null;
+        lensWarmupInProgress = false;
+        showUploadFailure(message);
+    }
+
+    private void showUploadFailure(String message) {
+        progress.setVisibility(View.GONE);
+        choose.setEnabled(true);
+        status.setText(message);
+    }
+
+    private void startLensUpload(Uri image) {
+        CookieManager.getInstance().flush();
+        status.setText("تم تجهيز جلسة Google Lens. جارٍ رفع الصورة...");
+        worker.execute(() -> {
+            try {
+                SearchResult result = googleLensSearch(image);
+                collectedLensLinks.addAll(result.aliexpressUrls);
+                runOnUiThread(() -> loadLensResultsInBackground(result.resultsPage));
+            } catch (Exception e) {
+                String error = safeMessage(e);
+                runOnUiThread(() -> showUploadFailure("تعذر إكمال البحث: " + error));
+            }
+        });
+    }
+
+    private final class LensBridge {
+        @JavascriptInterface
+        public void onLinks(String json) {
+            runOnUiThread(() -> {
+                try {
+                    JSONArray array = new JSONArray(json);
+                    for (int i = 0; i < array.length(); i++) {
+                        org.json.JSONObject item = array.optJSONObject(i);
+                        if (item == null) continue;
+                        String rawUrl = item.optString("href", "");
+                        String imageUrl = item.optString("image", "");
+                        SearchResult parsed = new SearchResult();
+                        addGoogleResult(parsed, rawUrl);
+                        for (String productUrl : parsed.aliexpressUrls) {
+                            // Only canonical product URLs with a Lens preview are
+                            // eligible for display. Never open or validate the product
+                            // page during collection.
+                            if (imageUrl.isEmpty()) continue;
+                            collectedLensLinks.add(productUrl);
+                            revealProductGallery();
+                            queueLensProductCard(productUrl, imageUrl);
+                        }
+                    }
+                    if (galleryStatus != null) {
+                        updateGalleryStatusCounter();
+                    }
+                } catch (Exception ignored) { }
+            });
+        }
+    }
+
+        // Show Google's actual result page inside the app so the user can inspect
+    // every visual result while we collect product links in parallel.
+    private void loadLensResultsInBackground(String resultUrl) {
+        lensPollCount = 0;
+        stableBottomPolls = 0;
+        lastLensHeight = -1;
+        lensAutoFinishStarted = false;
+        createProductGallery(0);
+        updateGalleryStatusCounter();
+        backgroundLensView = new WebView(this);
+        backgroundLensView.setVisibility(View.INVISIBLE);
+        backgroundLensView.setAlpha(0f);
+        backgroundLensView.getSettings().setJavaScriptEnabled(true);
+        backgroundLensView.getSettings().setDomStorageEnabled(true);
+        backgroundLensView.getSettings().setLoadWithOverviewMode(true);
+        backgroundLensView.getSettings().setUseWideViewPort(true);
+        backgroundLensView.getSettings().setUserAgentString(
+                "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36");
+        CookieManager.getInstance().setAcceptCookie(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(backgroundLensView, true);
+        backgroundLensView.addJavascriptInterface(new LensBridge(), "LensResults");
+        backgroundLensView.setWebViewClient(new WebViewClient() {
+            @Override public void onPageFinished(WebView view, String url) {
+                if (galleryStatus != null) updateGalleryStatusCounter();
+                pollLensDom();
+            }
+        });
+        resultsRoot.addView(backgroundLensView, new LinearLayout.LayoutParams(1, 1));
+        backgroundLensView.loadUrl(resultUrl);
+    }
+
+        // Automatically scroll the Lens result document and harvest each newly
+    // loaded batch. The user only chooses the image; no manual scrolling/tap.
+    private void pollLensDom() {
+        if (backgroundLensView == null || lensAutoFinishStarted) return;
+        // Keep collecting while the user browses the independent gallery.
+        lensPollCount++;
+        String script = "(function(){"
+                + "var out=[];var seen=new Set();"
+                + "function imgFor(a){var n=a;for(var k=0;k<6&&n;k++,n=n.parentElement){"
+                + "var imgs=n.querySelectorAll?n.querySelectorAll('img'):[];"
+                + "for(var j=0;j<imgs.length;j++){var im=imgs[j],r=im.getBoundingClientRect();"
+                + "var u=im.currentSrc||im.src||im.getAttribute('data-src')||im.getAttribute('data-lazy-src')||'';"
+                + "if(u&&r.width>=65&&r.height>=65&&im.naturalWidth>=65)return u;}}return '';}"
+                + "document.querySelectorAll('a[href]').forEach(function(a){var h=a.href||a.getAttribute('href')||'';"
+                + "if(!h||seen.has(h))return;seen.add(h);var im=imgFor(a);"
+                + "if(!im){var p=a.parentElement;if(p){var x=p.querySelector('img');if(x)im=x.currentSrc||x.src||'';}}"
+                + "out.push({href:h,image:im});});"
+                + "var el=document.scrollingElement||document.documentElement;"
+                + "var step=Math.max(450,Math.floor(window.innerHeight*0.8));"
+                + "el.scrollTop=Math.min(el.scrollTop+step,Math.max(0,el.scrollHeight-el.clientHeight));"
+                + "if(window.LensResults)window.LensResults.onLinks(JSON.stringify(out));"
+                + "return JSON.stringify({height:el.scrollHeight,top:el.scrollTop,client:el.clientHeight});"
+                + "})()";
+        backgroundLensView.evaluateJavascript(script, value -> {
+            if (backgroundLensView == null || lensAutoFinishStarted) return;
+            try {
+                String json = value == null ? "{}" : value;
+                if (json.length() >= 2 && json.startsWith("\"") && json.endsWith("\""))
+                    json = json.substring(1, json.length()-1).replace("\\\"","\"").replace("\\\\","\\");
+                org.json.JSONObject state = new org.json.JSONObject(json);
+                int height=state.optInt("height",0), top=state.optInt("top",0), client=state.optInt("client",0);
+                if(height==lastLensHeight && top+client>=height-12) stableBottomPolls++; else stableBottomPolls=0;
+                lastLensHeight=height;
+            } catch(Exception ignored) { }
+            if(galleryStatus!=null) updateGalleryStatusCounter();
+            if(stableBottomPolls>=10) {
+                if(galleryStatus!=null) updateGalleryStatusCounter();
+                uiHandler.postDelayed(this::pollLensDom,5000);
+            } else {
+                uiHandler.postDelayed(this::pollLensDom,1200);
+            }
+        });
+    }
+
+        private void autoFinishLensResults() {
+        // Results are streamed into the gallery; never stop at the first URL.
+    }
+
+    private void updateGalleryStatusCounter() {
+        if (galleryStatus != null) {
+            galleryStatus.setText("نتائج البحث الجارية: " + galleryCardCount);
+        }
+    }
+
+    private void finishLensResults() {
+        if (galleryStatus != null) updateGalleryStatusCounter();
+    }
+
+        private int dp(int value) {
+        return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    private void createProductGallery(int total) {
+        galleryCardCount = 0;
+        galleryDisplayed = false;
+        currentGalleryRow = null;
+        resultsRoot = new LinearLayout(this);
+        resultsRoot.setOrientation(LinearLayout.VERTICAL);
+        resultsRoot.setBackgroundColor(0xFFF5F6F8);
+        galleryPanel = new LinearLayout(this);
+        galleryPanel.setOrientation(LinearLayout.VERTICAL);
+        galleryPanel.setVisibility(View.GONE);
+        galleryPanel.setPadding(dp(3), dp(12), dp(3), dp(12));
+        TextView heading = new TextView(this);
+        heading.setText("نتائج المنتجات");
+        heading.setTextSize(21);
+        heading.setTypeface(null, Typeface.BOLD);
+        heading.setTextColor(0xFF172033);
+        galleryPanel.addView(heading, new LinearLayout.LayoutParams(-1,-2));
+        galleryStatus = new TextView(this);
+        updateGalleryStatusCounter();
+        galleryStatus.setTextSize(13);
+        galleryStatus.setTextColor(0xFF596579);
+        galleryStatus.setPadding(0,dp(6),0,dp(10));
+        galleryPanel.addView(galleryStatus,new LinearLayout.LayoutParams(-1,-2));
+        ScrollView scroll=new ScrollView(this);
+        galleryGrid=new LinearLayout(this);
+        galleryGrid.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(galleryGrid,new ScrollView.LayoutParams(-1,-2));
+        galleryPanel.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        Button newSearch=new Button(this);
+        newSearch.setText("البحث عن صورة أخرى");
+        newSearch.setOnClickListener(v->{
+            lensAutoFinishStarted=true;
+            if(backgroundLensView!=null){backgroundLensView.stopLoading();backgroundLensView.destroy();backgroundLensView=null;}
+            mainView.setVisibility(View.VISIBLE);
+            if (mainView.getParent() instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) mainView.getParent()).removeView(mainView);
+            }
+            setContentView(mainView);
+        });
+        galleryPanel.addView(newSearch,new LinearLayout.LayoutParams(-1,-2));
+        productPanel=new LinearLayout(this);
+        productPanel.setOrientation(LinearLayout.VERTICAL);
+        productPanel.setVisibility(View.GONE);
+        productPanel.setBackgroundColor(0xFFFFFFFF);
+        Button backToGallery=new Button(this);
+        backToGallery.setText("العودة إلى صور النتائج");
+        backToGallery.setOnClickListener(v->{
+            if(productWebView!=null){productWebView.stopLoading();productPanel.removeView(productWebView);productWebView.destroy();productWebView=null;}
+            productPanel.setVisibility(View.GONE);galleryPanel.setVisibility(View.VISIBLE);
+        });
+        productPanel.addView(backToGallery,new LinearLayout.LayoutParams(-1,-2));
+        if (mainView.getParent() instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) mainView.getParent()).removeView(mainView);
+        }
+        resultsRoot.addView(mainView,new LinearLayout.LayoutParams(-1,0,1));
+        resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,1));
+        resultsRoot.addView(productPanel,new LinearLayout.LayoutParams(-1,0,1));
+        setContentView(resultsRoot);
+    }
+
+        private void stopCandidateValidation() {
+        // Product cards no longer use a hidden validator WebView.
+        if (validatorWebView != null) {
+            validatorWebView.stopLoading();
+            if (validatorWebView.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup)validatorWebView.getParent()).removeView(validatorWebView);
+            validatorWebView.destroy();
+            validatorWebView=null;
+        }
+    }
+
+        private void queueLensProductCard(String productUrl, String lensImageUrl) {
+        String key=productUrl+"|"+lensImageUrl;
+        if(!displayedProductKeys.add(key)) return;
+        imageLoader.execute(()->{
+            Bitmap bitmap=downloadProductImage(lensImageUrl);
+            if(bitmap!=null) runOnUiThread(()->addLensProductCard(bitmap,productUrl));
+        });
+    }
+
+    private void revealProductGallery() {
+        if (galleryDisplayed || galleryPanel == null || mainView == null) return;
+        galleryDisplayed = true;
+        mainView.setVisibility(View.GONE);
+        galleryPanel.setVisibility(View.VISIBLE);
+        if (galleryStatus != null) {
+            updateGalleryStatusCounter();
+        }
+    }
+
+    private void addLensProductCard(Bitmap bitmap,String url) {
+        if(bitmap==null||galleryGrid==null)return;
+        revealProductGallery();
+        if(galleryCardCount%2==0){
+            currentGalleryRow=new LinearLayout(this);
+            currentGalleryRow.setOrientation(LinearLayout.HORIZONTAL);
+            galleryGrid.addView(currentGalleryRow,new LinearLayout.LayoutParams(-1,-2));
+        }
+        FrameLayout card=new FrameLayout(this);
+        android.graphics.drawable.GradientDrawable cardOutline =
+                new android.graphics.drawable.GradientDrawable();
+        cardOutline.setColor(0xFFFFFFFF);
+        cardOutline.setCornerRadius(dp(14));
+        cardOutline.setStroke(dp(3), 0xFFE53935);
+        card.setBackground(cardOutline);
+        card.setClipToOutline(true);
+        card.setElevation(dp(2));
+        ImageView image=new ImageView(this);
+        image.setImageBitmap(bitmap);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        image.setBackgroundColor(0xFFE8EBF0);
+        card.addView(image,new FrameLayout.LayoutParams(-1,-1));
+        LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(0,dp(174),1f);
+        params.setMargins(dp(5),dp(4),dp(5),dp(4));
+        currentGalleryRow.addView(card,params);
+        // Open the already-canonical product URL immediately on tap.
+        // No reachability request or preflight check is performed.
+        card.setOnClickListener(v -> openProductFromCard(url));
+        // Keep each row at two weighted slots. A temporary spacer after
+        // the first card changes row measurement when the next card arrives.
+        galleryCardCount++;
+        if(galleryStatus!=null)updateGalleryStatusCounter();
+    }
+
+        // Compatibility wrapper for the unused legacy candidate flow.
+    private void addProductImageCard(Bitmap bitmap, String url) {
+        addLensProductCard(bitmap, url);
+    }
+
+    private void openProductFromCard(String url) {
+        if (resultsRoot == null || productPanel == null) return;
+        galleryPanel.setVisibility(View.GONE);
+        productPanel.setVisibility(View.VISIBLE);
+        if (productWebView != null) {
+            productPanel.removeView(productWebView);
+            productWebView.destroy();
+        }
+        productWebView = new WebView(this);
+        productWebView.getSettings().setJavaScriptEnabled(true);
+        productWebView.getSettings().setDomStorageEnabled(true);
+        productWebView.getSettings().setLoadWithOverviewMode(true);
+        productWebView.getSettings().setUseWideViewPort(true);
+        productWebView.setWebChromeClient(new WebChromeClient());
+        productWebView.setWebViewClient(new WebViewClient());
+        productPanel.addView(productWebView, new LinearLayout.LayoutParams(-1, 0, 1));
+        productWebView.loadUrl(url);
+    }
+
+    private Bitmap downloadProductImage(String imageUrl) {
+        HttpURLConnection connection = null;
+        try {
+            URL parsed = new URL(imageUrl);
+            if (!"https".equalsIgnoreCase(parsed.getProtocol())
+                    && !"http".equalsIgnoreCase(parsed.getProtocol())) return null;
+            connection = (HttpURLConnection) parsed.openConnection();
+            connection.setConnectTimeout(10000);
+            connection.setReadTimeout(15000);
+            connection.setInstanceFollowRedirects(true);
+            connection.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36");
+            try (InputStream input = connection.getInputStream()) {
+                BitmapFactory.Options options = new BitmapFactory.Options();
+                options.inSampleSize = 2;
+                return BitmapFactory.decodeStream(input, null, options);
+            }
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+    }
+
+    private static class SearchResult {
+        String resultsPage;
+        String responseHtml;
+        Set<String> aliexpressUrls = new LinkedHashSet<>();
+    }
+
+    // Upload once per attempt, retrying transient network failures with
+    // progressively longer timeouts. The prepared image bytes are reused.
+    private SearchResult googleLensSearch(Uri image) throws Exception {
+        byte[] imageBytes = makeUploadImage(image);
+        Exception lastError = null;
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL("https://lens.google.com/v3/upload?q=AliExpress").openConnection();
+                CookieManager googleCookies = CookieManager.getInstance();
+                String existingCookies = googleCookies.getCookie("https://lens.google.com");
+                if (existingCookies != null && !existingCookies.isEmpty()) {
+                    c.setRequestProperty("Cookie", existingCookies);
+                }
+                String boundary = "----PicImageSearchLensBoundary7MA4YWxk";
+                c.setRequestMethod("POST");
+                c.setConnectTimeout(30000);
+                c.setReadTimeout(180000);
+                c.setInstanceFollowRedirects(true);
+                c.setDoOutput(true);
+                c.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36");
+                c.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+                c.setRequestProperty("Origin", "https://lens.google.com");
+                c.setRequestProperty("Referer", "https://lens.google.com/");
+                c.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+
+                ByteArrayOutputStream body = new ByteArrayOutputStream();
+                write(body, "--" + boundary + "\r\nContent-Disposition: form-data; name=\"encoded_image\"; filename=\"image.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n");
+                body.write(imageBytes);
+                write(body, "\r\n--" + boundary + "--\r\n");
+                byte[] requestBody = body.toByteArray();
+                c.setFixedLengthStreamingMode(requestBody.length);
+                final int attemptNumber = attempt;
+                runOnUiThread(() -> status.setText("جارٍ رفع الصورة إلى Google Lens (المحاولة " + attemptNumber + " من 3)..."));
+                try (OutputStream out = c.getOutputStream()) {
+                    int offset = 0;
+                    while (offset < requestBody.length) {
+                        int count = Math.min(16 * 1024, requestBody.length - offset);
+                        out.write(requestBody, offset, count);
+                        offset += count;
+                    }
+                    out.flush();
+                }
+
+                // Reaching this point means the complete multipart body was written
+                // and closed. Now wait for Google's HTTP acknowledgement.
+                runOnUiThread(() -> status.setText("اكتمل إرسال الصورة. ننتظر تأكيد Google لاستلامها..."));
+                int code = c.getResponseCode();
+                Map<String, List<String>> responseHeaders = c.getHeaderFields();
+                if (responseHeaders != null) {
+                    for (Map.Entry<String, List<String>> header : responseHeaders.entrySet()) {
+                        if (header.getKey() != null && "Set-Cookie".equalsIgnoreCase(header.getKey())
+                                && header.getValue() != null) {
+                            for (String cookie : header.getValue()) {
+                                if (cookie != null && !cookie.isEmpty()) {
+                                    googleCookies.setCookie("https://lens.google.com", cookie);
+                                }
+                            }
+                        }
+                    }
+                    googleCookies.flush();
+                }
+                if (code == 408 || code == 429 || code >= 500) {
+                    throw new java.io.IOException("Google Lens HTTP " + code);
+                }
+                InputStream stream = code >= 400 ? c.getErrorStream() : c.getInputStream();
+                String html = readAll(stream);
+                String resultUrl = c.getURL().toString();
+                if (code < 200 || code >= 300) {
+                    throw new java.io.IOException("لم يؤكد Google استلام الصورة (HTTP " + code + ")");
+                }
+                URI confirmedUri = new URI(resultUrl);
+                String confirmedHost = confirmedUri.getHost();
+                boolean googleHost = confirmedHost != null
+                        && (confirmedHost.equalsIgnoreCase("google.com")
+                        || confirmedHost.toLowerCase(java.util.Locale.US).endsWith(".google.com"));
+                if (!googleHost || html.trim().isEmpty()) {
+                    throw new java.io.IOException("رد Google غير صالح بعد الرفع (HTTP " + code
+                            + ", host=" + confirmedHost + ", body=" + html.length() + " حرف)");
+                }
+                String lowerHtml = html.toLowerCase(java.util.Locale.US);
+                if (lowerHtml.contains("unusual traffic")
+                        || lowerHtml.contains("our systems have detected")
+                        || lowerHtml.contains("sorry/index")
+                        || lowerHtml.contains("accounts.google.com/signin")) {
+                    throw new java.io.IOException("Google أعاد صفحة تحقق أو تسجيل دخول بدل نتائج الصورة");
+                }
+                runOnUiThread(() -> status.setText("أكد Google استلام الصورة. جارٍ فتح نتائج Lens..."));
+
+                SearchResult result = new SearchResult();
+                result.resultsPage = resultUrl;
+                result.responseHtml = html;
+                Matcher embedded = Pattern.compile("(?i)https?[^\\s\\\"'<>]*aliexpress\\.com[^\\s\\\"'<>]*").matcher(html);
+                while (embedded.find()) addGoogleResult(result, embedded.group());
+                return result;
+            } catch (Exception e) {
+                lastError = e;
+                if (attempt == 3 || (e instanceof Exception && e.getMessage() != null
+                        && e.getMessage().startsWith("Google Lens HTTP ")
+                        && !e.getMessage().contains("408") && !e.getMessage().contains("429")
+                        && !e.getMessage().matches(".*HTTP 5[0-9][0-9].*"))) {
+                    break;
+                }
+                runOnUiThread(() -> status.setText("الاتصال بطيء أو انقطع. سنعيد رفع الصورة تلقائيًا..."));
+                try {
+                    Thread.sleep(1500L * attempt);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new Exception("تم إيقاف البحث");
+                }
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+        throw new Exception("تعذر رفع الصورة بعد 3 محاولات. تحقق من الاتصال ثم أعد المحاولة. السبب: "
+                + (lastError == null ? "Network error" : safeMessage(lastError)));
+    }
+
+    private void addGoogleResult(SearchResult result, String raw) {
+        if (raw == null || raw.isEmpty()) return;
+
+        // Lens can return JSON-escaped, percent-encoded or Google-wrapped URLs.
+        LinkedHashSet<String> candidates = new LinkedHashSet<>();
+        String value = decode(raw).replace("\\/", "/").replace("\\u0026", "&");
+        candidates.add(value);
+        String decoded = value;
+        for (int i = 0; i < 3; i++) {
+            try {
+                String next = java.net.URLDecoder.decode(decoded, "UTF-8");
+                if (next.equals(decoded)) break;
+                decoded = next;
+                candidates.add(decoded);
+            } catch (Exception ignored) { break; }
+        }
+
+        Pattern direct = Pattern.compile("(?i)https?://[^\\s\\\"'<>\\\\]*aliexpress\\.com[^\\s\\\"'<>\\\\]*");
+        for (String candidate : new ArrayList<>(candidates)) {
+            Matcher matcher = direct.matcher(candidate.replace("\\/", "/").replace("&amp;", "&"));
+            while (matcher.find()) candidates.add(matcher.group());
+        }
+
+        for (String candidate : candidates) {
+            String u = cleanUrl(candidate.trim()).replace("\\/", "/");
+            try {
+                if (u.startsWith("/")) u = "https://www.google.com" + u;
+                URI parsed = new URI(u);
+                String host = parsed.getHost();
+
+                if (isAliExpress(u) && isProductUrl(u)) {
+                    String canonicalUrl = canonicalAliExpressProductUrl(u);
+                    if (canonicalUrl != null) result.aliexpressUrls.add(canonicalUrl);
+                    continue;
+                }
+
+                // Unwrap Google redirect destinations such as url, q and imgrefurl.
+                String query = parsed.getRawQuery();
+                if (query != null && (host == null || host.toLowerCase(java.util.Locale.US).contains("google."))) {
+                    for (String part : query.split("&")) {
+                        int eq = part.indexOf('=');
+                        if (eq <= 0) continue;
+                        String key = part.substring(0, eq).toLowerCase(java.util.Locale.US);
+                        if (key.equals("q") || key.equals("url") || key.equals("imgrefurl")
+                                || key.equals("adurl") || key.equals("target") || key.equals("redirect")
+                                || key.equals("redirect_url") || key.equals("href")) {
+                            String destination = java.net.URLDecoder.decode(part.substring(eq + 1), "UTF-8");
+                            if (destination.toLowerCase(java.util.Locale.US).contains("aliexpress")) {
+                                addGoogleResult(result, destination);
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // Keep checking the other URL representations returned by Lens.
+            }
+        }
+    }
+    // Resize and recompress uploads so large camera photos do not trigger HTTP 413.
+    private byte[] makeUploadImage(Uri image) throws Exception {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        try (InputStream in = getContentResolver().openInputStream(image)) {
+            if (in == null) throw new Exception("تعذرت قراءة الصورة");
+            BitmapFactory.decodeStream(in, null, bounds);
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0)
+            throw new Exception("صيغة الصورة غير مدعومة");
+        int sample = 1;
+        while (Math.max(bounds.outWidth / sample, bounds.outHeight / sample) > 1400)
+            sample *= 2;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = sample;
+        Bitmap bitmap;
+        try (InputStream in = getContentResolver().openInputStream(image)) {
+            if (in == null) throw new Exception("تعذرت قراءة الصورة");
+            bitmap = BitmapFactory.decodeStream(in, null, options);
+        }
+        if (bitmap == null) throw new Exception("تعذر تجهيز الصورة");
+        try {
+            int quality = 82;
+            ByteArrayOutputStream compressed = new ByteArrayOutputStream();
+            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, compressed);
+            while (compressed.size() > 1200 * 1024 && quality > 48) {
+                quality -= 8;
+                compressed.reset();
+                bitmap.compress(Bitmap.CompressFormat.JPEG, quality, compressed);
+            }
+            return compressed.toByteArray();
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    // Convert Lens product links to one stable AliExpress item URL without
+    // requesting the product page. Unknown or malformed product IDs are rejected.
+    private String canonicalAliExpressProductUrl(String candidate) {
+        try {
+            URI uri = new URI(candidate);
+            if (!isAliExpress(candidate)) return null;
+            String path = uri.getPath();
+            if (path == null) return null;
+            Matcher matcher = Pattern.compile("(?i)/(?:item|i)/(\\d{10,20})(?:\\.html)?/?").matcher(path);
+            if (!matcher.find()) return null;
+            String productId = matcher.group(1);
+            return "https://www.aliexpress.com/item/" + productId + ".html";
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private boolean isProductUrl(String candidate) {
+        try {
+            URI uri = new URI(candidate);
+            String host = uri.getHost();
+            String path = uri.getPath();
+            return host != null && (host.equalsIgnoreCase("aliexpress.com")
+                    || host.toLowerCase(java.util.Locale.US).endsWith(".aliexpress.com"))
+                    && path != null && (path.matches("(?i).*/item/[0-9]+(?:[.]html)?/?")
+                    || path.matches("(?i).*/i/[0-9]+[.]html/?"));
+        } catch (Exception ignored) { return false; }
+    }
+
+    // Use Google's interactive Lens site and its own file upload in one WebView session.
+    private void showLensBrowser() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(0xFFFFFFFF);
+
+        Button back = new Button(this);
+        back.setText("رجوع لاختيار صورة أخرى");
+        page.addView(back, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView hint = new TextView(this);
+        hint.setText("اضغط «تحميل صورة» في Google Lens. سيختار التطبيق الصورة التي حددتها تلقائيًا لبدء البحث.");
+        hint.setTextSize(14);
+        hint.setPadding(12, 8, 12, 8);
+        hint.setTextColor(0xFF263247);
+        page.addView(hint, new LinearLayout.LayoutParams(-1, -2));
+
+        productWebView = new WebView(this);
+        WebSettings settings = productWebView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setUseWideViewPort(true);
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
+        settings.setSupportMultipleWindows(true);
+        settings.setAllowFileAccess(true);
+        settings.setUserAgentString("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+
+        CookieManager cookies = CookieManager.getInstance();
+        cookies.setAcceptCookie(true);
+        cookies.setAcceptThirdPartyCookies(productWebView, true);
+
+        productWebView.setWebViewClient(new WebViewClient());
+        productWebView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> callback,
+                    FileChooserParams params) {
+                if (lensFileCallback != null) {
+                    lensFileCallback.onReceiveValue(null);
+                    lensFileCallback = null;
+                }
+                lensFileCallback = callback;
+                if (selectedImage != null) {
+                    lensFileCallback.onReceiveValue(new Uri[]{selectedImage});
+                    lensFileCallback = null;
+                } else {
+                    lensFileCallback.onReceiveValue(null);
+                    lensFileCallback = null;
+                }
+                return true;
+            }
+        });
+
+        page.addView(productWebView, new LinearLayout.LayoutParams(-1, 0, 1));
+        back.setOnClickListener(v -> {
+            if (lensFileCallback != null) {
+                lensFileCallback.onReceiveValue(null);
+                lensFileCallback = null;
+            }
+            if (productWebView != null) {
+                productWebView.stopLoading();
+                productWebView.destroy();
+                productWebView = null;
+            }
+            setContentView(mainView);
+        });
+
+        setContentView(page);
+        productWebView.loadUrl("https://lens.google.com/upload?hl=en");
+    }
+
+    // Show only verified AliExpress product URLs; hide search and category pages.
+    private void showProductLinks(List<String> urls) {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(24, 28, 24, 20);
+        page.setBackgroundColor(0xFFF7F8FA);
+
+        TextView heading = new TextView(this);
+        heading.setText("روابط المنتجات على AliExpress");
+        heading.setTextSize(20);
+        heading.setTypeface(null, Typeface.BOLD);
+        heading.setTextColor(0xFF172033);
+        page.addView(heading);
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout links = new LinearLayout(this);
+        links.setOrientation(LinearLayout.VERTICAL);
+        for (String url : urls) {
+            TextView link = new TextView(this);
+            link.setText(url);
+            link.setTextSize(14);
+            link.setTextColor(0xFF1267B2);
+            link.setTextIsSelectable(true);
+            link.setPadding(12, 16, 12, 16);
+            links.addView(link, new LinearLayout.LayoutParams(-1, -2));
+            link.setOnClickListener(v -> open(url));
+            View separator = new View(this);
+            separator.setBackgroundColor(0xFFD9DEE7);
+            links.addView(separator, new LinearLayout.LayoutParams(-1, 1));
+        }
+        scroll.addView(links);
+        page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        Button back = new Button(this);
+        back.setText("بحث عن صورة أخرى");
+        page.addView(back, new LinearLayout.LayoutParams(-1, -2));
+        back.setOnClickListener(v -> setContentView(mainView));
+        setContentView(page);
+    }
+
+    private boolean isProductReachable(String candidate) {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(candidate).openConnection();
+            c.setRequestMethod("GET");
+            c.setInstanceFollowRedirects(true);
+            c.setConnectTimeout(12000);
+            c.setReadTimeout(15000);
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/125.0 Mobile Safari/537.36");
+            int code = c.getResponseCode();
+            String finalUrl = c.getURL().toString();
+            c.disconnect();
+            return code >= 200 && code < 400 && isAliExpress(finalUrl)
+                    && (finalUrl.contains("/item/") || finalUrl.matches(".*/i/\\d+\\.html.*"));
+        } catch (Exception ignored) { return false; }
+    }
+
+    private static boolean isAliExpress(String u) {
+        try {
+            String host = new URI(u).getHost();
+            return host != null && (host.equalsIgnoreCase("aliexpress.com")
+                    || host.toLowerCase().endsWith(".aliexpress.com"));
+        } catch (Exception ignored) { return false; }
+    }
+
+    private static String cleanUrl(String u) {
+        return u.replace("&amp;", "&").replace("\\u0026", "&").replaceAll("[),.;]+$", "");
+    }
+    private static String decode(String s) {
+        return s.replace("&amp;", "&").replace("\\u003d", "=").replace("\\u0026", "&")
+                .replace("\\/", "/").replace("&quot;", "\"").replace("&#39;", "'");
+    }
+    private static void write(OutputStream out, String s) throws Exception { out.write(s.getBytes("UTF-8")); }
+    private static String readAll(InputStream in) throws Exception {
+        if (in == null) return "";
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192]; int n;
+        while ((n = in.read(buf)) != -1) b.write(buf, 0, n);
+        return b.toString("UTF-8");
+    }
+    private static String safeMessage(Exception e) {
+        String m = e.getMessage(); return m == null ? e.getClass().getSimpleName() : m;
+    }
+    // Try AliExpress product URLs in Lens order. Failed navigation, HTTP errors,
+    // captcha/login redirects, and non-product destinations advance to the next URL.
+    private void openProductCandidates(List<String> urls, int index) {
+        if (index >= urls.size()) {
+            if (galleryStatus != null) {
+                updateGalleryStatusCounter();
+            }
+            stopCandidateValidation();
+            return;
+        }
+
+        final int attempt = index;
+        final String candidate = urls.get(index);
+        final boolean[] handled = {false};
+
+        stopCandidateValidation();
+        validatorWebView = new WebView(this);
+        validatorWebView.setVisibility(View.INVISIBLE);
+        validatorWebView.setAlpha(0f);
+        validatorWebView.getSettings().setJavaScriptEnabled(true);
+        validatorWebView.getSettings().setDomStorageEnabled(true);
+        validatorWebView.getSettings().setLoadsImagesAutomatically(true);
+        validatorWebView.getSettings().setUserAgentString(
+                "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36");
+        resultsRoot.addView(validatorWebView, new LinearLayout.LayoutParams(1, 1));
+
+        Runnable failAndContinue = () -> {
+            if (handled[0]) return;
+            handled[0] = true;
+            stopCandidateValidation();
+            if (galleryStatus != null) {
+                updateGalleryStatusCounter();
+            }
+            uiHandler.postDelayed(() -> openProductCandidates(urls, attempt + 1), 450);
+        };
+
+        validatorWebView.setWebViewClient(new WebViewClient() {
+            @Override public void onReceivedError(WebView view, android.webkit.WebResourceRequest request,
+                    android.webkit.WebResourceError error) {
+                if (request.isForMainFrame()) failAndContinue.run();
+            }
+
+            @Override public void onReceivedHttpError(WebView view, android.webkit.WebResourceRequest request,
+                    android.webkit.WebResourceResponse response) {
+                if (request.isForMainFrame() && response.getStatusCode() >= 400) {
+                    failAndContinue.run();
+                }
+            }
+
+            @Override public void onPageFinished(WebView view, String loadedUrl) {
+                if (handled[0]) return;
+                String finalUrl = view.getUrl();
+                if (finalUrl == null || !isProductUrl(finalUrl)) {
+                    failAndContinue.run();
+                    return;
+                }
+                // Accept only AliExpress product-media CDN images. Generic page
+                // metadata can point to the AliExpress logo, so it is never trusted
+                // unless it is hosted on a product-image CDN.
+                String script = "(function(){"
+                        + "function good(u){try{var x=new URL(u,location.href),h=x.hostname.toLowerCase(),p=x.pathname.toLowerCase();"
+                        + "if(!/^https?:$/.test(x.protocol))return false;"
+                        + "if(!(h.endsWith('alicdn.com')||h.endsWith('aliexpress-media.com')))return false;"
+                        + "if(/logo|icon|sprite|avatar|placeholder|loading|default|store_badge/i.test(p))return false;"
+                        + "return true;}catch(e){return false;}}"
+                        + "var candidates=[];"
+                        + "function add(u,score){if(u&&good(u))candidates.push({u:new URL(u,location.href).href,s:score});}"
+                        + "document.querySelectorAll('meta[property=\\\"og:image\\\"],meta[name=\\\"twitter:image\\\"]').forEach(function(m){add(m.content,2);});"
+                        + "document.querySelectorAll('script[type=\\\"application/ld+json\\\"]').forEach(function(s){try{"
+                        + "var j=JSON.parse(s.textContent);function walk(o){if(!o)return;if(Array.isArray(o)){o.forEach(walk);return;}"
+                        + "if(typeof o==='object'){if(o['@type']==='Product'||(Array.isArray(o['@type'])&&o['@type'].indexOf('Product')>=0)){"
+                        + "var im=o.image;if(typeof im==='string')add(im,8);else if(Array.isArray(im))im.forEach(function(v){add(typeof v==='string'?v:v&&v.url,8);});"
+                        + "else if(im&&im.url)add(im.url,8);}Object.keys(o).forEach(function(k){if(k!=='image')walk(o[k]);});}}walk(j);"
+                        + "}catch(e){}});"
+                        + "Array.from(document.querySelectorAll('img')).forEach(function(i){"
+                        + "var u=i.currentSrc||i.src||i.getAttribute('data-src')||i.getAttribute('data-lazy-src')||i.getAttribute('image-src');"
+                        + "var w=i.naturalWidth||i.width||0,h=i.naturalHeight||i.height||0;"
+                        + "if(w>=160&&h>=160)add(u,6+(w*h/1000000));"
+                        + "['data-src','data-lazy-src','image-src','src'].forEach(function(k){var v=i.getAttribute(k);if(v)add(v,3);});"
+                        + "});"
+                        + "document.querySelectorAll('source[srcset],img[srcset]').forEach(function(i){var v=i.getAttribute('srcset');if(v){"
+                        + "v.split(',').forEach(function(part){add(part.trim().split(/\\\\s+/)[0],4);});}});"
+                        + "candidates.sort(function(a,b){return b.s-a.s;});"
+                        + "var unique=[];var seen=new Set();candidates.forEach(function(x){if(!seen.has(x.u)){seen.add(x.u);unique.push(x.u);}});"
+                        + "return JSON.stringify({page:location.href,image:unique.length?unique[0]:'',count:unique.length});"
+                        + "})()";
+                view.evaluateJavascript(script, value -> {
+                    if (handled[0]) return;
+                    try {
+                        Object decoded = new org.json.JSONTokener(value == null ? "null" : value).nextValue();
+                        String payload = decoded instanceof String ? (String) decoded : String.valueOf(decoded);
+                        org.json.JSONObject data = new org.json.JSONObject(payload);
+                        String imageUrl = data.optString("image", "");
+                        if (imageUrl.isEmpty() || (!imageUrl.startsWith("https://")
+                                && !imageUrl.startsWith("http://"))) {
+                            failAndContinue.run();
+                            return;
+                        }
+                        handled[0] = true;
+                        stopCandidateValidation();
+                        if (galleryStatus != null) {
+                            updateGalleryStatusCounter();
+                        }
+                        imageLoader.execute(() -> {
+                            Bitmap bitmap = downloadProductImage(imageUrl);
+                            if (bitmap != null) {
+                                runOnUiThread(() -> addProductImageCard(bitmap, candidate));
+                            }
+                        });
+                        // Start checking the next result immediately; image loading
+                        // happens independently so cards appear as soon as each image arrives.
+                        uiHandler.postDelayed(() -> openProductCandidates(urls, attempt + 1), 250);
+                    } catch (Exception ignored) {
+                        failAndContinue.run();
+                    }
+                });
+            }
+        });
+
+        if (galleryStatus != null) {
+            updateGalleryStatusCounter();
+        }
+        uiHandler.postDelayed(failAndContinue, 25000);
+        try {
+            validatorWebView.loadUrl(candidate);
+        } catch (Exception e) {
+            failAndContinue.run();
+        }
+    }
+
+    // Manual retry from the result list remains available.
+    private void open(String url) {
+        ArrayList<String> one = new ArrayList<>();
+        one.add(url);
+        openProductCandidates(one, 0);
+    }
+
+    @Override public void onBackPressed() {
+        if (productPanel != null && productPanel.getVisibility() == View.VISIBLE
+                && galleryPanel != null) {
+            if (productWebView != null && productWebView.canGoBack()) {
+                productWebView.goBack();
+                return;
+            }
+            if (productWebView != null) {
+                productWebView.stopLoading();
+                productPanel.removeView(productWebView);
+                productWebView.destroy();
+                productWebView = null;
+            }
+            productPanel.setVisibility(View.GONE);
+            galleryPanel.setVisibility(View.VISIBLE);
+            return;
+        }
+        if (productWebView != null && productWebView.canGoBack()) {
+            productWebView.goBack();
+        } else if (productWebView != null) {
+            productWebView.stopLoading();
+            productWebView.destroy();
+            productWebView = null;
+            setContentView(mainView);
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    @Override protected void onDestroy() {
+        worker.shutdownNow();
+        imageLoader.shutdownNow();
+        super.onDestroy();
+    }
+}
