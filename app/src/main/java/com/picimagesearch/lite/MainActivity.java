@@ -943,6 +943,7 @@ public class MainActivity extends Activity {
     private void startLensUpload(LensJob job) {
         if (job.profileCookies == null) {
             finishLensJob(job, "جلسة الصورة غير جاهزة");
+            markLensUploadResponseFinished(job);
             return;
         }
         job.profileCookies.flush();
