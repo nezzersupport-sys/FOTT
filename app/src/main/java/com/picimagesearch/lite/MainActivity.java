@@ -112,14 +112,8 @@ public class MainActivity extends Activity {
         String resultPageUrl;
         String responseHtml;
         byte[] uploadImageBytes;
-        LinearLayout resultSection;
         LinearLayout windowCard;
         TextView windowStatus;
-        LinearLayout resultGrid;
-        LinearLayout currentRow;
-        int resultCardCount = 0;
-        final Set<String> displayedKeys = new LinkedHashSet<>();
-        final Set<String> pendingKeys = new LinkedHashSet<>();
         int pollCount = 0;
         int stableBottomPolls = 0;
         int lastHeight = -1;
@@ -136,6 +130,13 @@ public class MainActivity extends Activity {
         boolean initialized = false;
         int releasedJobs = 0;
         boolean deleted = false;
+        LinearLayout resultSection;
+        LinearLayout resultGrid;
+        LinearLayout currentRow;
+        TextView resultStatus;
+        int resultCardCount = 0;
+        final Set<String> displayedKeys = new LinkedHashSet<>();
+        final Set<String> pendingKeys = new LinkedHashSet<>();
         BrowserSession(String profileName, int expectedJobs) {
             this.profileName = profileName;
             this.expectedJobs = expectedJobs;
