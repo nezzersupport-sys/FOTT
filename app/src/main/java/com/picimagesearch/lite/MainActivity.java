@@ -1032,6 +1032,23 @@ public class MainActivity extends Activity {
             setContentView(mainView);
         });
         galleryPanel.addView(newSearch,new LinearLayout.LayoutParams(-1,-2));
+
+        // Keep the six isolated browser sessions and all twelve Lens result
+        // WebViews available without reducing the default full-screen product
+        // gallery. The user can expand/collapse this live monitor on demand.
+        Button toggleLensMonitor = new Button(this);
+        toggleLensMonitor.setText("عرض المتصفحات الستة ونوافذ Lens الاثنتي عشرة");
+        lensWindowsPanel.setVisibility(View.GONE);
+        toggleLensMonitor.setOnClickListener(v -> {
+            boolean show = lensWindowsPanel.getVisibility() != View.VISIBLE;
+            lensWindowsPanel.setVisibility(show ? View.VISIBLE : View.GONE);
+            toggleLensMonitor.setText(show
+                    ? "إخفاء لوحة المتصفحات — العودة للنتائج"
+                    : "عرض المتصفحات الستة ونوافذ Lens الاثنتي عشرة");
+        });
+        galleryPanel.addView(toggleLensMonitor,new LinearLayout.LayoutParams(-1,-2));
+        galleryPanel.addView(lensWindowsPanel,new LinearLayout.LayoutParams(-1,dp(230)));
+
         productPanel=new LinearLayout(this);
         productPanel.setOrientation(LinearLayout.VERTICAL);
         productPanel.setVisibility(View.GONE);
