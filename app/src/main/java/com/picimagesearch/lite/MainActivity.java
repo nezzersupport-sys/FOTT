@@ -161,8 +161,7 @@ public class MainActivity extends Activity {
                 // the final URL to remain exactly lens.google.com.
                 if (url != null && url.toLowerCase(java.util.Locale.US).contains("google.com")) {
                     CookieManager.getInstance().flush();
-                    if (batchWarmupStarted && !batchWarmupComplete)
-                        completeBatchLensWarmup(batchWarmupGeneration);
+                    // Per-batch warmup WebViews own their own completion callbacks.
                 }
             }
         });
@@ -212,6 +211,9 @@ public class MainActivity extends Activity {
     private boolean batchWarmupComplete = false;
     private boolean batchCookiesCleared = false;
     private int batchWarmupGeneration = -1;
+    private int batchWarmupStartIndex = -1;
+    private int batchWarmupEndIndex = -1;
+    private WebView batchWarmupView;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private int lensPollCount = 0;
     private int stableBottomPolls = 0;
@@ -296,56 +298,106 @@ public class MainActivity extends Activity {
         }
     }
 
+    // Start each group of up to three images as a fresh Lens session.
+    // All images are already prepared; only session creation and upload are batched.
     private void beginBatchLensWarmup(int generation) {
-        if (!batchSearchActive || generation != batchGeneration || lensSessionWebView == null) {
-            failBatchLensWarmup(generation, "تعذر تهيئة جلسة Google Lens.");
+        if (!batchSearchActive || generation != batchGeneration) return;
+        batchImageIndex = lensJobs.size(); // all batches are now scheduled
+        startLensBatch(generation, 0);
+    }
+
+    private void startLensBatch(int generation, int startIndex) {
+        if (!batchSearchActive || generation != batchGeneration) return;
+        if (startIndex >= lensJobs.size()) {
+            boolean allFinished = true;
+            for (LensJob job : lensJobs) if (!job.finished) { allFinished = false; break; }
+            if (allFinished) finishBatchSearch();
             return;
         }
+
+        final int endIndex = Math.min(startIndex + 3, lensJobs.size());
         batchWarmupStarted = true;
         batchWarmupComplete = false;
         batchCookiesCleared = false;
         batchWarmupGeneration = generation;
-        lensSessionWebView.stopLoading();
-        lensSessionWebView.clearCache(true);
-        lensSessionWebView.clearHistory();
-        lensSessionWebView.clearFormData();
+        batchWarmupStartIndex = startIndex;
+        batchWarmupEndIndex = endIndex;
+        final long batchStartedAt = System.currentTimeMillis();
 
         CookieManager cookies = CookieManager.getInstance();
         cookies.setAcceptCookie(true);
         cookies.removeAllCookies(removed -> {
             if (!batchSearchActive || generation != batchGeneration
-                    || generation != batchWarmupGeneration) return;
+                    || generation != batchWarmupGeneration
+                    || startIndex != batchWarmupStartIndex) return;
             cookies.flush();
             batchCookiesCleared = true;
-            lensSessionWebView.loadUrl("https://lens.google.com/");
-            uiHandler.postDelayed(() -> completeBatchLensWarmup(generation), 5000);
+
+            // A separate warmup WebView belongs to this batch only.
+            WebView warmup = new WebView(this);
+            batchWarmupView = warmup;
+            warmup.setVisibility(View.INVISIBLE);
+            warmup.setAlpha(0f);
+            warmup.getSettings().setJavaScriptEnabled(true);
+            warmup.getSettings().setDomStorageEnabled(true);
+            cookies.setAcceptThirdPartyCookies(warmup, true);
+            if (resultsRoot != null)
+                resultsRoot.addView(warmup, new LinearLayout.LayoutParams(1, 1));
+            warmup.setWebViewClient(new WebViewClient() {
+                private boolean completed = false;
+                @Override public void onPageFinished(WebView view, String url) {
+                    if (!completed && url != null
+                            && url.toLowerCase(java.util.Locale.US).contains("google.com")) {
+                        completed = true;
+                        completeBatchLensWarmup(generation, startIndex, endIndex,
+                                batchStartedAt, warmup);
+                    }
+                }
+            });
+            warmup.loadUrl("https://lens.google.com/");
+            uiHandler.postDelayed(() -> completeBatchLensWarmup(generation, startIndex,
+                    endIndex, batchStartedAt, warmup), 5000);
         });
     }
 
-    private void completeBatchLensWarmup(int generation) {
+    private void completeBatchLensWarmup(int generation, int startIndex, int endIndex,
+            long batchStartedAt, WebView warmup) {
         if (!batchSearchActive || generation != batchGeneration
-                || generation != batchWarmupGeneration || !batchCookiesCleared || batchWarmupComplete) return;
+                || generation != batchWarmupGeneration
+                || startIndex != batchWarmupStartIndex
+                || endIndex != batchWarmupEndIndex
+                || !batchCookiesCleared || batchWarmupComplete) return;
+
         batchWarmupComplete = true;
+        batchWarmupStarted = false;
         CookieManager.getInstance().flush();
-        status.setText("جارٍ تجهيز جلسات البحث...");
-        // Create every hidden Lens WebView together. Only image uploads are staggered.
-        batchImageIndex = lensJobs.size();
-        for (int i = 0; i < lensJobs.size(); i++) {
-            LensJob job = lensJobs.get(i);
-            if (!isCurrentJob(job)) continue;
-            createHiddenLensSession(job);
-            if (job.finished || job.uploadImageBytes == null) continue;
-            final long delay = (i / 3) * 10000L;
-            uiHandler.postDelayed(() -> {
-                if (isCurrentJob(job) && !job.uploadStarted) {
-                    job.uploadStarted = true;
-                    startLensUpload(job);
-                }
-            }, delay);
+        if (warmup != null) {
+            warmup.stopLoading();
+            if (warmup.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) warmup.getParent()).removeView(warmup);
+            warmup.destroy();
         }
-        boolean allFinished = true;
-        for (LensJob job : lensJobs) if (!job.finished) { allFinished = false; break; }
-        if (allFinished) finishBatchSearch();
+        if (batchWarmupView == warmup) batchWarmupView = null;
+
+        status.setText("جارٍ تشغيل دفعة البحث...");
+        for (int i = startIndex; i < endIndex; i++) {
+            LensJob job = lensJobs.get(i);
+            if (!isCurrentJob(job) || job.uploadImageBytes == null) continue;
+            createHiddenLensSession(job);
+            job.uploadStarted = true;
+            startLensUpload(job);
+        }
+
+        // Keep batch starts 10 seconds apart, but never overlap cookie resets.
+        int nextStart = endIndex;
+        if (nextStart < lensJobs.size()) {
+            long remaining = Math.max(0L, 10000L - (System.currentTimeMillis() - batchStartedAt));
+            uiHandler.postDelayed(() -> startLensBatch(generation, nextStart), remaining);
+        } else {
+            boolean allFinished = true;
+            for (LensJob job : lensJobs) if (!job.finished) { allFinished = false; break; }
+            if (allFinished) finishBatchSearch();
+        }
     }
 
     private void failBatchLensWarmup(int generation, String message) {
@@ -353,6 +405,13 @@ public class MainActivity extends Activity {
         batchSearchActive = false;
         batchWarmupStarted = false;
         batchWarmupComplete = false;
+        if (batchWarmupView != null) {
+            batchWarmupView.stopLoading();
+            if (batchWarmupView.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) batchWarmupView.getParent()).removeView(batchWarmupView);
+            batchWarmupView.destroy();
+            batchWarmupView = null;
+        }
         for (LensJob job : new ArrayList<>(lensJobs)) {
             if (job.webView != null) {
                 job.webView.stopLoading();
