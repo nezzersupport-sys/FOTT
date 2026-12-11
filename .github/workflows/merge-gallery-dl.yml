@@ -170,7 +170,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add gallery_dl app/src/main/java/com/picimagesearch/lite/GalleryExtractorActivity.java app/src/main/java/com/picimagesearch/lite/FacebookLinkResolver.java app/src/main/res/xml/file_paths.xml app/src/main/AndroidManifest.xml app/build.gradle build.gradle settings.gradle GALLERY_DL_LICENSE
+          git add gallery_dl app/src/main/java/com/picimagesearch/lite/MainActivity.java app/src/main/java/com/picimagesearch/lite/GalleryExtractorActivity.java app/src/main/java/com/picimagesearch/lite/FacebookLinkResolver.java app/src/main/res/xml/file_paths.xml app/src/main/AndroidManifest.xml app/build.gradle build.gradle settings.gradle GALLERY_DL_LICENSE
           if ! git diff --cached --quiet; then
             git commit -m "Integrate gallery-dl extractor into FOTT"
             git push origin HEAD:feature/gallery-dl-image-handoff
