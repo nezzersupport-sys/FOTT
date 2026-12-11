@@ -1216,7 +1216,7 @@ public class MainActivity extends Activity {
 
     // Compatibility wrapper for the unused legacy candidate flow.
     private void addProductImageCard(Bitmap bitmap, String url) {
-        if (!lensJobs.isEmpty()) addLensProductCard(lensJobs.get(0), bitmap, url);
+        addLensProductCard(bitmap, url);
     }
 
     private void openProductFromCard(String url) {
