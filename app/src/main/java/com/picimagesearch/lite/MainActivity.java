@@ -1118,14 +1118,11 @@ public class MainActivity extends Activity {
         if (mainView.getParent() instanceof android.view.ViewGroup) {
             ((android.view.ViewGroup) mainView.getParent()).removeView(mainView);
         }
-        // Give the Lens monitor most of the screen: the previous 1.45 weight
-        // left a 190dp tile viewport that looked like only one row (two windows).
-        // The collected-results interface is the primary workspace. Keep the
-        // independent Lens browsers running in a compact monitor while results
-        // from all image jobs stream into their own sections below.
+        // Keep the six visible Lens browser windows as the primary workspace.
+        // The unified product gallery remains visible in a smaller lower panel.
         resultsRoot.addView(mainView,new LinearLayout.LayoutParams(-1,0,0.12f));
-        resultsRoot.addView(lensWindowsPanel,new LinearLayout.LayoutParams(-1,0,0.65f));
-        resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,2.50f));
+        resultsRoot.addView(lensWindowsPanel,new LinearLayout.LayoutParams(-1,0,2.50f));
+        resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,0.85f));
         resultsRoot.addView(productPanel,new LinearLayout.LayoutParams(-1,0,1));
         setContentView(resultsRoot);
     }
