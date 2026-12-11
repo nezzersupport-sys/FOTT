@@ -22,6 +22,9 @@ import android.webkit.ValueCallback;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.CookieManager;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+import androidx.webkit.ProfileStore;
 import android.graphics.Typeface;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -76,6 +79,8 @@ public class MainActivity extends Activity {
     private int batchGeneration = 0;
     private boolean batchSearchActive = false;
     private final Object googleCookieLock = new Object();
+    // Immutable cookie snapshot captured from the one master Lens session.
+    private String baseLensCookies = "";
 
     private final class LensJob {
         final Uri image;
@@ -91,6 +96,9 @@ public class MainActivity extends Activity {
         boolean resultTimeoutScheduled = false;
         boolean uploadResponseReceived = false;
         boolean resultQueued = false;
+        boolean resultViewActive = false;
+        String profileName;
+        CookieManager profileCookies;
         String resultPageUrl;
         byte[] uploadImageBytes;
         LinearLayout resultSection;
@@ -368,6 +376,8 @@ public class MainActivity extends Activity {
         batchWarmupComplete = true;
         batchWarmupStarted = false;
         CookieManager.getInstance().flush();
+        baseLensCookies = CookieManager.getInstance().getCookie("https://lens.google.com");
+        if (baseLensCookies == null) baseLensCookies = "";
         if (warmup != null) {
             warmup.stopLoading();
             if (warmup.getParent() instanceof android.view.ViewGroup)
@@ -386,7 +396,7 @@ public class MainActivity extends Activity {
             LensJob job = lensJobs.get(batchImageIndex++);
             if (job.finished || job.uploadImageBytes == null) continue;
             job.uploadStarted = true;
-            startLensUpload(job);
+            prepareLensJobSession(job, () -> startLensUpload(job));
             return;
         }
 
@@ -435,15 +445,18 @@ public class MainActivity extends Activity {
     // Each selected image owns an independent, hidden WebView.
     // All extracted product cards are added to the original shared full-screen gallery.
     private void createHiddenLensSession(LensJob job) {
-        WebView web = new WebView(this);
-        job.webView = web;
+        WebView web = job.webView;
+        if (web == null || job.profileCookies == null) {
+            finishLensJob(job, "جلسة نتائج الصورة غير جاهزة");
+            return;
+        }
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setLoadWithOverviewMode(true);
         settings.setUseWideViewPort(true);
         settings.setUserAgentString("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36");
-        CookieManager cookies = CookieManager.getInstance();
+        CookieManager cookies = job.profileCookies;
         cookies.setAcceptCookie(true);
         cookies.setAcceptThirdPartyCookies(web, true);
         web.addJavascriptInterface(new LensBridge(job), "LensResults");
@@ -484,6 +497,7 @@ public class MainActivity extends Activity {
         web.setVisibility(View.INVISIBLE);
         web.setAlpha(0f);
         resultsRoot.addView(web, new LinearLayout.LayoutParams(1, 1));
+        job.resultViewActive = true;
         // Open the result URL returned for this image directly. Its upload has
         // already been acknowledged and its cookies stored before this point.
         job.resultNavigationStarted = true;
@@ -498,7 +512,7 @@ public class MainActivity extends Activity {
         if (!batchSearchActive) return;
         int active = 0;
         for (LensJob job : lensJobs)
-            if (!job.finished && job.webView != null) active++;
+            if (!job.finished && job.resultViewActive) active++;
         while (active < MAX_ACTIVE_LENS_RESULT_VIEWS && !pendingLensResultPages.isEmpty()) {
             LensJob next = pendingLensResultPages.remove(0);
             next.resultQueued = false;
@@ -530,6 +544,13 @@ public class MainActivity extends Activity {
             finishedView.destroy();
             job.webView = null;
         }
+        job.resultViewActive = false;
+        if (job.profileName != null) {
+            try { ProfileStore.getInstance().deleteProfile(job.profileName); }
+            catch (Exception ignored) { }
+            job.profileName = null;
+        }
+        job.profileCookies = null;
         job.finished = true;
         openPendingLensResultPages();
         if (error != null && galleryStatus != null)
@@ -573,11 +594,64 @@ public class MainActivity extends Activity {
         status.setText(message);
     }
 
+    // Give every image a dedicated WebView profile. Its initial cookies are copied
+    // from the master Lens session, while subsequent response cookies stay in this profile.
+    private void prepareLensJobSession(LensJob job, Runnable ready) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            finishLensJob(job, "إصدار Android System WebView لا يدعم الجلسات المستقلة");
+            return;
+        }
+        try {
+            String profileName = "lens_g" + job.generation + "_i" + job.index;
+            WebView web = new WebView(this);
+            // Must be the first WebView operation, before settings, clients or navigation.
+            WebViewCompat.setProfile(web, profileName);
+            job.webView = web;
+            job.profileName = profileName;
+            job.profileCookies = WebViewCompat.getProfile(web).getCookieManager();
+            job.profileCookies.setAcceptCookie(true);
+            WebViewCompat.getProfile(web).getWebStorage().deleteAllData();
+            job.profileCookies.removeAllCookies(removed -> {
+                if (!isCurrentJob(job)) return;
+                String snapshot = baseLensCookies == null ? "" : baseLensCookies.trim();
+                if (snapshot.isEmpty()) {
+                    job.profileCookies.flush();
+                    ready.run();
+                    return;
+                }
+                String[] pairs = snapshot.split(";\\s*");
+                final int[] remaining = {0};
+                for (String pair : pairs) if (pair != null && pair.contains("=")) remaining[0]++;
+                if (remaining[0] == 0) {
+                    job.profileCookies.flush();
+                    ready.run();
+                    return;
+                }
+                for (String pair : pairs) {
+                    if (pair == null || !pair.contains("=")) continue;
+                    job.profileCookies.setCookie("https://lens.google.com", pair, accepted -> {
+                        remaining[0]--;
+                        if (remaining[0] == 0 && isCurrentJob(job)) {
+                            job.profileCookies.flush();
+                            ready.run();
+                        }
+                    });
+                }
+            });
+        } catch (Exception e) {
+            finishLensJob(job, "تعذر إنشاء جلسة مستقلة للصورة: " + safeMessage(e));
+        }
+    }
+
     private void startLensUpload(LensJob job) {
-        CookieManager.getInstance().flush();
+        if (job.profileCookies == null) {
+            finishLensJob(job, "جلسة الصورة غير جاهزة");
+            return;
+        }
+        job.profileCookies.flush();
         worker.execute(() -> {
             try {
-                SearchResult result = googleLensSearch(job.uploadImageBytes);
+                SearchResult result = googleLensSearch(job.uploadImageBytes, job.profileCookies);
                 runOnUiThread(() -> {
                     markLensUploadResponseFinished(job);
                     if (!isCurrentJob(job)) return;
@@ -1020,14 +1094,13 @@ public class MainActivity extends Activity {
         }
     }
 
-    private SearchResult googleLensSearch(byte[] imageBytes) throws Exception {
+    private SearchResult googleLensSearch(byte[] imageBytes, CookieManager googleCookies) throws Exception {
         if (imageBytes == null || imageBytes.length == 0) throw new Exception("الصورة غير جاهزة للرفع");
         Exception lastError = null;
         for (int attempt = 1; attempt <= 3; attempt++) {
             HttpURLConnection c = null;
             try {
                 c = (HttpURLConnection) new URL("https://lens.google.com/v3/upload?q=AliExpress").openConnection();
-                CookieManager googleCookies = CookieManager.getInstance();
                 String existingCookies = googleCookies.getCookie("https://lens.google.com");
                 if (existingCookies != null && !existingCookies.isEmpty()) {
                     c.setRequestProperty("Cookie", existingCookies);
