@@ -1,6 +1,8 @@
 name: Integrate gallery-dl into FOTT and build APK
 
 on:
+  push:
+    branches: [feature/gallery-dl-image-handoff]
   workflow_dispatch:
 
 permissions:
@@ -16,42 +18,65 @@ jobs:
           ref: feature/gallery-dl-image-handoff
           persist-credentials: true
 
-      - name: Download gallery-dl Android source
+      - name: Download and adapt gallery-dl Android source
         run: |
           git clone --depth 1 --branch android-app https://github.com/nezzersupport-sys/gallery-dl.git /tmp/gallery-dl
           rm -rf gallery_dl
           cp -R /tmp/gallery-dl/gallery_dl ./gallery_dl
           mkdir -p app/src/main/java/com/picimagesearch/lite app/src/main/res/xml
-          sed \
-            -e 's/package com\\.nezzer\\.galleryextractor;/package com.picimagesearch.lite;/' \
-            -e 's/\\bMainActivity\\b/GalleryExtractorActivity/g' \
-            -e 's/intent\\.setPackage("com\\.cookiegames\\.smartcookie");/intent.setClassName(this, "com.picimagesearch.lite.MainActivity");/' \
-            /tmp/gallery-dl/app/src/main/java/com/nezzer/galleryextractor/MainActivity.java \
-            > app/src/main/java/com/picimagesearch/lite/GalleryExtractorActivity.java
-          sed 's/package com\\.nezzer\\.galleryextractor;/package com.picimagesearch.lite;/' \
-            /tmp/gallery-dl/app/src/main/java/com/nezzer/galleryextractor/FacebookLinkResolver.java \
-            > app/src/main/java/com/picimagesearch/lite/FacebookLinkResolver.java
-          cp /tmp/gallery-dl/app/src/main/res/xml/file_paths.xml app/src/main/res/xml/file_paths.xml
-          cp /tmp/gallery-dl/LICENSE ./GALLERY_DL_LICENSE
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+
+          source = Path("/tmp/gallery-dl/app/src/main/java/com/nezzer/galleryextractor")
+          target = Path("app/src/main/java/com/picimagesearch/lite")
+          activity = (source / "MainActivity.java").read_text()
+          activity = activity.replace(
+              "package com.nezzer.galleryextractor;",
+              "package com.picimagesearch.lite;"
+          )
+          activity = activity.replace("MainActivity", "GalleryExtractorActivity")
+          activity = activity.replace(
+              'intent.setPackage("com.cookiegames.smartcookie");',
+              'intent.setClassName(this, "com.picimagesearch.lite.MainActivity");'
+          )
+          (target / "GalleryExtractorActivity.java").write_text(activity)
+
+          resolver = (source / "FacebookLinkResolver.java").read_text()
+          resolver = resolver.replace(
+              "package com.nezzer.galleryextractor;",
+              "package com.picimagesearch.lite;"
+          )
+          (target / "FacebookLinkResolver.java").write_text(resolver)
+
+          shutil.copy2(
+              "/tmp/gallery-dl/app/src/main/res/xml/file_paths.xml",
+              "app/src/main/res/xml/file_paths.xml"
+          )
+          shutil.copy2("/tmp/gallery-dl/LICENSE", "GALLERY_DL_LICENSE")
+          PY
 
       - name: Configure Chaquopy and merge Android entry points
         run: |
           python3 - <<'PY'
           from pathlib import Path
+
           p = Path("settings.gradle")
           s = p.read_text()
-          s = s.replace("mavenCentral(); gradlePluginPortal()", "mavenCentral(); maven { url = \"https://chaquo.com/maven\" }; gradlePluginPortal()")
+          if "https://chaquo.com/maven" not in s:
+              s = s.replace(
+                  "mavenCentral(); gradlePluginPortal()",
+                  'mavenCentral(); maven { url = "https://chaquo.com/maven" }; gradlePluginPortal()'
+              )
           p.write_text(s)
 
-          p = Path("build.gradle")
-          p.write_text("""plugins {
+          Path("build.gradle").write_text("""plugins {
               id 'com.android.application' version '8.13.2' apply false
               id 'com.chaquo.python' version '17.2.0' apply false
           }
           """)
 
-          p = Path("app/build.gradle")
-          p.write_text("""plugins {
+          Path("app/build.gradle").write_text("""plugins {
               id 'com.android.application'
               id 'com.chaquo.python'
           }
@@ -93,9 +118,23 @@ jobs:
 
           p = Path("app/src/main/AndroidManifest.xml")
           s = p.read_text()
-          s = s.replace(
-              '</application>',
-              '''<activity android:name=".GalleryExtractorActivity" android:exported="false" />
+          if '.GalleryExtractorActivity' not in s:
+              s = s.replace(
+                  '</application>',
+                  '''<activity android:name=".GalleryExtractorActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="text/plain" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="http" />
+                          <data android:scheme="https" />
+                      </intent-filter>
+                  </activity>
                   <provider
                       android:name="androidx.core.content.FileProvider"
                       android:authorities="${applicationId}.provider"
@@ -105,13 +144,14 @@ jobs:
                           android:resource="@xml/file_paths" />
                   </provider>
               </application>'''
-          )
+              )
           p.write_text(s)
 
           p = Path("app/src/main/java/com/picimagesearch/lite/MainActivity.java")
           s = p.read_text()
           anchor = 'choose.setOnClickListener(v -> pickImage());'
-          addition = anchor + '''
+          if 'استخراج صور من رابط' not in s:
+              addition = anchor + '''
           
                   Button extractLink = new Button(this);
                   extractLink.setText("استخراج صور من رابط");
@@ -120,9 +160,9 @@ jobs:
                   root.addView(extractLink, ep);
                   extractLink.setOnClickListener(v ->
                           startActivity(new Intent(this, GalleryExtractorActivity.class)));'''
-          if anchor not in s:
-              raise SystemExit("Could not find the FOTT image-picker button insertion point")
-          s = s.replace(anchor, addition, 1)
+              if anchor not in s:
+                  raise SystemExit("Could not find the FOTT image-picker button insertion point")
+              s = s.replace(anchor, addition, 1)
           p.write_text(s)
           PY
 
