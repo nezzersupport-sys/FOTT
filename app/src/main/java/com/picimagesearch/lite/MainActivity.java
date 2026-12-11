@@ -495,7 +495,7 @@ public class MainActivity extends Activity {
                     job.resultTimeoutScheduled = true;
                     uiHandler.postDelayed(() -> {
                         if (isCurrentJob(job)) finishLensJob(job, null);
-                    }, 60000);
+                    }, 15000);
                 }
                 pollLensDom(job);
             }
@@ -526,6 +526,9 @@ public class MainActivity extends Activity {
 
     private void finishLensJob(LensJob job, String error) {
         if (job == null || job.finished) return;
+        // Stop this Lens page after its collection window; already-added gallery
+        // cards remain untouched and other image jobs continue independently.
+        if (job.webView != null) job.webView.stopLoading();
         job.finished = true;
         if (error != null && galleryStatus != null)
             galleryStatus.setText("انتهى بحث " + (job.index + 1) + " مع تعذر جزئي: " + error);
@@ -588,7 +591,7 @@ public class MainActivity extends Activity {
                         uiHandler.postDelayed(() -> {
                             if (isCurrentJob(job) && !job.pollingStarted)
                                 finishLensJob(job, "انتهت مهلة فتح نتائج Lens");
-                        }, 60000);
+                        }, 15000);
                     } else {
                         finishLensJob(job, "لم يُرجع Google رابط نتائج صالحًا");
                     }
