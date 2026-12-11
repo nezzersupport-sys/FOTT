@@ -326,7 +326,6 @@ public class MainActivity extends Activity {
         batchWarmupGeneration = generation;
         batchWarmupStartIndex = startIndex;
         batchWarmupEndIndex = endIndex;
-        final long batchStartedAt = System.currentTimeMillis();
 
         CookieManager cookies = CookieManager.getInstance();
         cookies.setAcceptCookie(true);
@@ -353,19 +352,18 @@ public class MainActivity extends Activity {
                     if (!completed && url != null
                             && url.toLowerCase(java.util.Locale.US).contains("google.com")) {
                         completed = true;
-                        completeBatchLensWarmup(generation, startIndex, endIndex,
-                                batchStartedAt, warmup);
+                        completeBatchLensWarmup(generation, startIndex, endIndex, warmup);
                     }
                 }
             });
             warmup.loadUrl("https://lens.google.com/");
             uiHandler.postDelayed(() -> completeBatchLensWarmup(generation, startIndex,
-                    endIndex, batchStartedAt, warmup), 5000);
+                    endIndex, warmup), 5000);
         });
     }
 
     private void completeBatchLensWarmup(int generation, int startIndex, int endIndex,
-            long batchStartedAt, WebView warmup) {
+            WebView warmup) {
         if (!batchSearchActive || generation != batchGeneration
                 || generation != batchWarmupGeneration
                 || startIndex != batchWarmupStartIndex
@@ -566,14 +564,16 @@ public class MainActivity extends Activity {
             try {
                 SearchResult result = googleLensSearch(job.uploadImageBytes);
                 runOnUiThread(() -> {
-                    markLensSearchRequestFinished(job);
-                    if (!isCurrentJob(job)) return;
+                    if (!isCurrentJob(job)) {
+                        markLensSearchRequestFinished(job);
+                        return;
+                    }
                     collectedLensLinks.addAll(result.aliexpressUrls);
                     job.resultsLoaded = true;
                     job.resultPageUrl = result.resultsPage;
                     if (job.webView != null && result.resultsPage != null
                             && !result.resultsPage.isEmpty()) {
-                        // Stop the initial Lens home navigation before opening this result.
+                        // Start this result page before allowing the next batch to reset cookies.
                         job.webView.stopLoading();
                         job.resultNavigationStarted = true;
                         job.webView.loadUrl(result.resultsPage);
@@ -585,12 +585,13 @@ public class MainActivity extends Activity {
                     } else {
                         finishLensJob(job, "لم يُرجع Google رابط نتائج صالحًا");
                     }
+                    markLensSearchRequestFinished(job);
                 });
             } catch (Exception e) {
                 String error = safeMessage(e);
                 runOnUiThread(() -> {
-                    markLensSearchRequestFinished(job);
                     finishLensJob(job, error);
+                    markLensSearchRequestFinished(job);
                 });
             }
         });
