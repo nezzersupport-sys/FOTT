@@ -22,9 +22,6 @@ import android.webkit.ValueCallback;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.CookieManager;
-import androidx.webkit.WebViewCompat;
-import androidx.webkit.WebViewFeature;
-import androidx.webkit.ProfileStore;
 import android.graphics.Typeface;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -788,10 +785,9 @@ public class MainActivity extends Activity {
             job.sessionReleased = true;
             session.releasedJobs++;
             if (!session.deleted && session.releasedJobs >= session.expectedJobs) {
-                // Drain this browser's own card queue; it does not block other browsers.
+                // Each browser keeps its own card queue, but WebView cookies use
+                // Android's stable shared CookieManager instead of experimental profiles.
                 session.cardWorker.shutdown();
-                try { ProfileStore.getInstance().deleteProfile(session.profileName); }
-                catch (Exception ignored) { }
                 session.deleted = true;
             }
         }
@@ -858,84 +854,37 @@ public class MainActivity extends Activity {
         status.setText(message);
     }
 
-    // Give every image a dedicated WebView profile. Its initial cookies are copied
-    // from the master Lens session, while subsequent response cookies stay in this profile.
+    // Each visible Lens window is a separate WebView, while cookies are kept
+    // in Android's standard shared CookieManager. Avoid experimental multi-profile
+    // WebView APIs, which are unavailable or unstable on many Android System WebView builds.
     private void prepareLensJobSession(LensJob job, Runnable ready) {
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-            finishLensJob(job, "إصدار Android System WebView لا يدعم الجلسات المستقلة");
-            markLensUploadResponseFinished(job);
-            return;
-        }
+        if (!isCurrentJob(job)) return;
         try {
             int browserIndex = (job.index / IMAGES_PER_BROWSER) % BROWSER_COUNT;
             BrowserSession session = browserSessions[browserIndex];
-            boolean initializeProfile = (job.index % IMAGES_PER_BROWSER) == 0;
             if (session == null || session.deleted) {
-                finishLensJob(job, "جلسة المتصفح المستقل غير متاحة");
+                finishLensJob(job, "جلسة المتصفح غير متاحة");
                 markLensUploadResponseFinished(job);
                 return;
             }
+
             job.browserSession = session;
-            if (!initializeProfile && !session.initialized) {
-                finishLensJob(job, "تعذر استكمال جلسة المتصفح المشتركة");
-                startNextLensUploadForBrowser(browserIndex, job.generation);
-                return;
-            }
+            CookieManager cookies = CookieManager.getInstance();
+            cookies.setAcceptCookie(true);
+            session.cookies = cookies;
+            job.profileCookies = cookies;
 
             WebView web = new WebView(this);
-            // Profile assignment must be the first WebView operation.
-            WebViewCompat.setProfile(web, session.profileName);
             job.webView = web;
-            job.profileName = session.profileName;
-            if (initializeProfile) {
-                session.cookies = WebViewCompat.getProfile(web).getCookieManager();
-                session.cookies.setAcceptCookie(true);
-            }
-            job.profileCookies = session.cookies;
+            cookies.setAcceptThirdPartyCookies(web, true);
             attachVisibleLensWindow(job, web);
             if (job.windowStatus != null)
-                job.windowStatus.setText("المتصفح " + (((job.index / 2) % BROWSER_COUNT) + 1)
-                        + " — الصورة " + ((job.index % 2) + 1) + " — تجهيز");
-
-            if (!initializeProfile) {
-                // The second WebView joins the same browser profile and cookie jar.
-                ready.run();
-                return;
-            }
-
-            WebViewCompat.getProfile(web).getWebStorage().deleteAllData();
-            session.cookies.removeAllCookies(removed -> {
-                if (!isCurrentJob(job)) return;
-                String snapshot = baseLensCookies == null ? "" : baseLensCookies.trim();
-                if (snapshot.isEmpty()) {
-                    session.cookies.flush();
-                    session.initialized = true;
-                    ready.run();
-                    return;
-                }
-                String[] pairs = snapshot.split(";\\s*");
-                final int[] remaining = {0};
-                for (String pair : pairs) if (pair != null && pair.contains("=")) remaining[0]++;
-                if (remaining[0] == 0) {
-                    session.cookies.flush();
-                    session.initialized = true;
-                    ready.run();
-                    return;
-                }
-                for (String pair : pairs) {
-                    if (pair == null || !pair.contains("=")) continue;
-                    session.cookies.setCookie("https://lens.google.com", pair, accepted -> {
-                        remaining[0]--;
-                        if (remaining[0] == 0 && isCurrentJob(job)) {
-                            session.cookies.flush();
-                            session.initialized = true;
-                            ready.run();
-                        }
-                    });
-                }
-            });
+                job.windowStatus.setText("المتصفح " + (browserIndex + 1)
+                        + " — الصورة " + ((job.index % IMAGES_PER_BROWSER) + 1)
+                        + " — تجهيز");
+            ready.run();
         } catch (Exception e) {
-            finishLensJob(job, "تعذر إنشاء جلسة المتصفح المستقلة: " + safeMessage(e));
+            finishLensJob(job, "تعذر تجهيز نافذة المتصفح: " + safeMessage(e));
             markLensUploadResponseFinished(job);
         }
     }
