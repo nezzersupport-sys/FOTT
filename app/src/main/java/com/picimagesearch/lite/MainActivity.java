@@ -310,6 +310,14 @@ public class MainActivity extends Activity {
         displayedProductKeys.clear();
         pendingProductKeys.clear();
         status.setText("جارٍ تجهيز جلسة البحث...");
+        for (int i = 0; i < BROWSER_COUNT; i++) {
+            int firstImage = i * IMAGES_PER_BROWSER;
+            int jobsForBrowser = Math.max(0,
+                    Math.min(IMAGES_PER_BROWSER, batchImages.size() - firstImage));
+            browserSessions[i] = jobsForBrowser == 0 ? null
+                    : new BrowserSession("lens_g" + batchGeneration + "_b" + (i + 1),
+                            jobsForBrowser);
+        }
         createProductGallery(0);
         if (resultsRoot == null) { finishBatchSearch(); return; }
 
@@ -744,23 +752,19 @@ public class MainActivity extends Activity {
             return;
         }
         try {
-            int pairStart = (job.index / IMAGES_PER_BROWSER) * IMAGES_PER_BROWSER;
-            BrowserSession session;
+            int browserIndex = (job.index / IMAGES_PER_BROWSER) % BROWSER_COUNT;
+            BrowserSession session = browserSessions[browserIndex];
             boolean initializeProfile = (job.index % IMAGES_PER_BROWSER) == 0;
-            if (initializeProfile) {
-                int pairJobs = Math.min(IMAGES_PER_BROWSER, lensJobs.size() - pairStart);
-                session = new BrowserSession("lens_g" + job.generation + "_b" + (job.index / IMAGES_PER_BROWSER),
-                        pairJobs);
-                job.browserSession = session;
-            } else {
-                LensJob firstJob = lensJobs.get(pairStart);
-                session = firstJob.browserSession;
-                if (session == null || !session.initialized || session.deleted) {
-                    finishLensJob(job, "تعذر استكمال جلسة المتصفح المشتركة");
-                    startNextLensUploadForBrowser((job.index / IMAGES_PER_BROWSER) % BROWSER_COUNT, job.generation);
-                    return;
-                }
-                job.browserSession = session;
+            if (session == null || session.deleted) {
+                finishLensJob(job, "جلسة المتصفح المستقل غير متاحة");
+                startNextLensUploadForBrowser(browserIndex, job.generation);
+                return;
+            }
+            job.browserSession = session;
+            if (!initializeProfile && !session.initialized) {
+                finishLensJob(job, "تعذر استكمال جلسة المتصفح المشتركة");
+                startNextLensUploadForBrowser(browserIndex, job.generation);
+                return;
             }
 
             WebView web = new WebView(this);
