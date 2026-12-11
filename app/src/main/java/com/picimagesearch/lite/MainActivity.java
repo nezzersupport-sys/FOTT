@@ -1109,8 +1109,6 @@ public class MainActivity extends Activity {
                 displayedProductKeys.add(key);
             });
         });
-    });
-        });
     }
 
     private String imageDedupKey(String imageUrl) {
