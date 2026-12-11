@@ -244,6 +244,50 @@ public class MainActivity extends Activity {
         // A fresh Lens session is created for every image search.
         lensSessionReady = false;
         // Session initialization is deferred until the user selects an image.
+
+        // Images shared by the extractor app enter the exact same search pipeline
+        // as images selected from the gallery.
+        handleIncomingImages(getIntent());
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingImages(intent);
+    }
+
+    private void handleIncomingImages(Intent intent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        if (!Intent.ACTION_SEND.equals(action)
+                && !Intent.ACTION_SEND_MULTIPLE.equals(action)) return;
+
+        ArrayList<Uri> incoming = new ArrayList<>();
+        android.content.ClipData clip = intent.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null && !incoming.contains(uri)) incoming.add(uri);
+            }
+        }
+
+        if (Intent.ACTION_SEND.equals(action)) {
+            Uri stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (stream == null && intent.getData() != null) stream = intent.getData();
+            if (stream != null && !incoming.contains(stream)) incoming.add(stream);
+        } else {
+            ArrayList<Uri> streams = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            if (streams != null) {
+                for (Uri uri : streams) {
+                    if (uri != null && !incoming.contains(uri)) incoming.add(uri);
+                }
+            }
+        }
+
+        if (!incoming.isEmpty()) {
+            // The search() method de-duplicates and randomly keeps ten when needed.
+            search(incoming);
+        }
     }
 
     private void pickImage() {
