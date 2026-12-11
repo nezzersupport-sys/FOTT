@@ -87,6 +87,9 @@ public class MainActivity extends Activity {
     private int batchGeneration = 0;
     private boolean batchSearchActive = false;
     private final Object googleCookieLock = new Object();
+    // Card extraction runs in strict pairs of browser profiles: 0-1, 2-3, 4-5.
+    private final Object cardWaveLock = new Object();
+    private int activeCardWave = 0;
     // Immutable cookie snapshot captured from the one master Lens session.
     private String baseLensCookies = "";
 
@@ -141,8 +144,11 @@ public class MainActivity extends Activity {
 
     private final class BrowserSession {
         final String profileName;
+        final int browserIndex;
         final int expectedJobs;
         final ExecutorService cardWorker = Executors.newSingleThreadExecutor();
+        boolean cardDrainScheduled = false;
+        boolean cardWaveDrained = false;
         final ArrayList<BrowserProductCard> products = new ArrayList<>();
         CookieManager cookies;
         boolean initialized = false;
@@ -155,8 +161,9 @@ public class MainActivity extends Activity {
         int resultCardCount = 0;
         final Set<String> displayedKeys = new LinkedHashSet<>();
         final Set<String> pendingKeys = new LinkedHashSet<>();
-        BrowserSession(String profileName, int expectedJobs) {
+        BrowserSession(String profileName, int browserIndex, int expectedJobs) {
             this.profileName = profileName;
+            this.browserIndex = browserIndex;
             this.expectedJobs = expectedJobs;
         }
     }
@@ -321,6 +328,7 @@ public class MainActivity extends Activity {
 
         batchImageIndex = 0;
         batchImagesPrepared = 0;
+        synchronized (cardWaveLock) { activeCardWave = 0; }
         for (int i = 0; i < BROWSER_COUNT; i++) browserNextSequence[i] = 0;
         batchSearchActive = true;
         batchWarmupStarted = false;
@@ -337,7 +345,7 @@ public class MainActivity extends Activity {
                     Math.min(IMAGES_PER_BROWSER, batchImages.size() - firstImage));
             browserSessions[i] = jobsForBrowser == 0 ? null
                     : new BrowserSession("lens_g" + batchGeneration + "_b" + (i + 1),
-                            jobsForBrowser);
+                            i, jobsForBrowser);
         }
         createProductGallery(0);
         if (resultsRoot == null) { finishBatchSearch(); return; }
@@ -492,7 +500,87 @@ public class MainActivity extends Activity {
     private void maybeFinishBatchSearch() {
         if (!batchSearchActive || !allBrowserJobsDispatched()) return;
         for (LensJob job : lensJobs) if (!job.finished) return;
+        if (activeCardWave < getCardWaveCount()) return;
         finishBatchSearch();
+    }
+
+    private int getCardWaveCount() {
+        int lastBrowser = -1;
+        for (int i = 0; i < BROWSER_COUNT; i++)
+            if (browserSessions[i] != null) lastBrowser = i;
+        return lastBrowser < 0 ? 0 : (lastBrowser / 2) + 1;
+    }
+
+    // Start the next pair only after both browsers in the current pair have
+    // finished their Lens collection and drained their own card queues.
+    private void scheduleCardWaveDrain(int generation) {
+        if (!batchSearchActive || generation != batchGeneration) return;
+        final int wave;
+        synchronized (cardWaveLock) { wave = activeCardWave; }
+        if (wave >= getCardWaveCount()) return;
+
+        for (int browser = wave * 2; browser < Math.min(BROWSER_COUNT, wave * 2 + 2); browser++) {
+            BrowserSession session = browserSessions[browser];
+            if (session == null || session.cardWaveDrained || session.cardDrainScheduled) continue;
+
+            boolean browserJobsFinished = true;
+            for (LensJob item : lensJobs) {
+                if (((item.index / IMAGES_PER_BROWSER) % BROWSER_COUNT) == browser
+                        && !item.finished) {
+                    browserJobsFinished = false;
+                    break;
+                }
+            }
+            if (!browserJobsFinished) continue;
+
+            session.cardDrainScheduled = true;
+            try {
+                session.cardWorker.execute(() -> runOnUiThread(() -> {
+                    if (!batchSearchActive || generation != batchGeneration) return;
+                    session.cardWaveDrained = true;
+                    advanceCardWaveIfReady(generation);
+                }));
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                session.cardWaveDrained = true;
+            }
+        }
+        advanceCardWaveIfReady(generation);
+    }
+
+    private void advanceCardWaveIfReady(int generation) {
+        if (!batchSearchActive || generation != batchGeneration) return;
+        final int wave;
+        synchronized (cardWaveLock) { wave = activeCardWave; }
+        if (wave >= getCardWaveCount()) {
+            maybeFinishBatchSearch();
+            return;
+        }
+        for (int browser = wave * 2; browser < Math.min(BROWSER_COUNT, wave * 2 + 2); browser++) {
+            BrowserSession session = browserSessions[browser];
+            if (session != null && !session.cardWaveDrained) return;
+        }
+        synchronized (cardWaveLock) {
+            if (activeCardWave == wave) {
+                activeCardWave++;
+                cardWaveLock.notifyAll();
+            }
+        }
+        scheduleCardWaveDrain(generation);
+        maybeFinishBatchSearch();
+    }
+
+    private boolean awaitCardWave(BrowserSession session, int generation) {
+        synchronized (cardWaveLock) {
+            while (batchSearchActive && generation == batchGeneration
+                    && (session.browserIndex / 2) > activeCardWave) {
+                try { cardWaveLock.wait(); }
+                catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return batchSearchActive && generation == batchGeneration;
+        }
     }
 
     private void failBatchLensWarmup(int generation, String message) {
@@ -723,6 +811,7 @@ public class MainActivity extends Activity {
         // window is evicted only when a ninth result page needs a display slot.
         job.resultViewActive = false;
         job.finished = true;
+        scheduleCardWaveDrain(job.generation);
         updateLensWindowStatus();
         openPendingLensResultPages();
         if (error != null && galleryStatus != null)
@@ -1114,6 +1203,10 @@ public class MainActivity extends Activity {
         if (owner.displayedKeys.contains(localKey) || !owner.pendingKeys.add(localKey)) return;
         final int generation = job.generation;
         owner.cardWorker.execute(() -> {
+            if (!awaitCardWave(owner, generation)) {
+                runOnUiThread(() -> owner.pendingKeys.remove(localKey));
+                return;
+            }
             Bitmap bitmap = null;
             for (int attempt = 0; attempt < 3 && bitmap == null; attempt++) {
                 if (attempt > 0) {
