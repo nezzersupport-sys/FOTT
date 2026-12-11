@@ -502,14 +502,9 @@ public class MainActivity extends Activity {
         // Open the result URL returned for this image directly. Its upload has
         // already been acknowledged and its cookies stored before this point.
         job.resultNavigationStarted = true;
-        if (job.responseHtml != null && !job.responseHtml.trim().isEmpty()) {
-            // Display the exact HTML returned by this image's upload response.
-            // Re-fetching the one-time result URL can leave isolated profiles blank.
-            web.loadDataWithBaseURL(job.resultPageUrl, job.responseHtml,
-                    "text/html", "UTF-8", job.resultPageUrl);
-        } else {
-            web.loadUrl(job.resultPageUrl);
-        }
+        // Restore the previously used Google navigation path. Rendering the raw
+        // upload response exposed Google's verification page in every result tile.
+        web.loadUrl(job.resultPageUrl);
         uiHandler.postDelayed(() -> {
             if (isCurrentJob(job) && !job.pollingStarted)
                 finishLensJob(job, "انتهت مهلة فتح نتائج Lens");
