@@ -929,10 +929,10 @@ public class MainActivity extends Activity {
             } catch(Exception ignored) { }
             if(galleryStatus!=null) updateGalleryStatusCounter();
             if(job.stableBottomPolls>=10) {
-                // The page stayed at the bottom without loading new content; release
-                // this renderer so the next queued image can be searched.
-                finishLensJob(job, null);
-                return;
+                // Match the proven collector: Lens may append more products after
+                // a pause at the bottom, so keep polling until the 60-second
+                // collection timeout instead of closing this result page early.
+                uiHandler.postDelayed(() -> pollLensDom(job),5000);
             } else {
                 uiHandler.postDelayed(() -> pollLensDom(job),1200);
             }
