@@ -128,7 +128,7 @@ public class MainActivity extends Activity {
         final String globalKey;
         final String productUrl;
         final String imageUrl;
-        final Bitmap bitmap;
+        Bitmap bitmap;
         BrowserProductCard(String localKey, String globalKey, String productUrl,
                            String imageUrl, Bitmap bitmap) {
             this.localKey = localKey;
@@ -857,13 +857,16 @@ public class MainActivity extends Activity {
         worker.execute(() -> {
             try {
                 SearchResult result = googleLensSearch(job.uploadImageBytes, job.profileCookies);
+                // Release the prepared JPEG as soon as this browser's upload completes.
+                job.uploadImageBytes = null;
                 runOnUiThread(() -> {
                     markLensUploadResponseFinished(job);
                     if (!isCurrentJob(job)) return;
                     collectedLensLinks.addAll(result.aliexpressUrls);
                     job.resultsLoaded = true;
                     job.resultPageUrl = result.resultsPage;
-                    job.responseHtml = result.responseHtml;
+                    // The response HTML is not needed after extracting the result URL.
+                    job.responseHtml = null;
                     if (result.resultsPage != null && !result.resultsPage.isEmpty()) {
                         // The HTTP upload is complete; queue its independent result page.
                         // The next image upload is already allowed to start, while no more
@@ -879,6 +882,7 @@ public class MainActivity extends Activity {
                     }
                 });
             } catch (Exception e) {
+                job.uploadImageBytes = null;
                 String error = safeMessage(e);
                 runOnUiThread(() -> {
                     markLensUploadResponseFinished(job);
@@ -1144,6 +1148,9 @@ public class MainActivity extends Activity {
                             + owner.resultCardCount + " منتجاً — جمع مستقل");
                 }
                 aggregateBrowserProductCard(product);
+                // The unified ImageView owns the displayed bitmap; do not keep a second
+                // reference in the browser's historical card list.
+                product.bitmap = null;
                 updateGalleryStatusCounter();
             });
         });
@@ -1155,6 +1162,7 @@ public class MainActivity extends Activity {
         if (product == null || product.bitmap == null || product.bitmap.isRecycled()) return;
         if (!displayedProductKeys.add(product.globalKey)) return;
         addLensProductCard(product.bitmap, product.productUrl);
+        product.bitmap = null;
     }
 
     private String imageDedupKey(String imageUrl) {
