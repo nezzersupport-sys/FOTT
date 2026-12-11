@@ -947,7 +947,9 @@ public class MainActivity extends Activity {
     private void updateGalleryStatusCounter() {
         if (galleryStatus != null) {
             int total = 0;
-            for (LensJob job : lensJobs) total += job.resultCardCount;
+            for (BrowserSession session : browserSessions) {
+                if (session != null) total += session.resultCardCount;
+            }
             galleryCardCount = total;
             galleryStatus.setText("المعرض الموحد: " + displayedProductKeys.size()
                     + " منتجاً فريداً — عمليات البحث: " + lensJobs.size());
@@ -1129,13 +1131,17 @@ public class MainActivity extends Activity {
     }
 
     private void queueLensProductCard(LensJob job, String productUrl, String lensImageUrl) {
-        if (job == null || job.generation != batchGeneration
+        if (job == null || job.browserSession == null || job.generation != batchGeneration
                 || productUrl == null || productUrl.isEmpty()
                 || lensImageUrl == null || lensImageUrl.isEmpty()) return;
-        final String key = productUrl + "|" + lensImageUrl;
-        // Reserve only while a download is in flight. A failed download must
-        // not poison the permanent displayed-key set and block a later retry.
-        if (displayedProductKeys.contains(key) || !pendingProductKeys.add(key)) return;
+        final BrowserSession owner = job.browserSession;
+        final String localKey = productUrl + "|" + imageDedupKey(lensImageUrl);
+        final String globalKey = productUrl + "|" + lensImageUrl;
+        if (owner.displayedKeys.contains(localKey) || !owner.pendingKeys.add(localKey)) return;
+        if (displayedProductKeys.contains(globalKey) || !pendingProductKeys.add(globalKey)) {
+            owner.pendingKeys.remove(localKey);
+            return;
+        }
         final int generation = job.generation;
         imageLoader.execute(() -> {
             Bitmap bitmap = null;
@@ -1151,23 +1157,57 @@ public class MainActivity extends Activity {
             }
             final Bitmap downloaded = bitmap;
             runOnUiThread(() -> {
-                pendingProductKeys.remove(key);
-                // A late download from an older search must never enter the
-                // currently visible gallery.
+                owner.pendingKeys.remove(localKey);
+                pendingProductKeys.remove(globalKey);
                 if (generation != batchGeneration || job.generation != generation) {
                     if (downloaded != null && !downloaded.isRecycled()) downloaded.recycle();
                     return;
                 }
-                if (downloaded == null) return; // eligible for a future retry
-                if (displayedProductKeys.contains(key)) {
+                if (downloaded == null) return;
+                if (owner.displayedKeys.contains(localKey)) {
                     downloaded.recycle();
                     return;
                 }
-                addLensProductCard(downloaded, productUrl);
-                // Mark displayed only after the card was actually inserted.
-                displayedProductKeys.add(key);
+                addBrowserProductCard(owner, downloaded, productUrl);
+                owner.displayedKeys.add(localKey);
+                owner.resultCardCount++;
+                if (owner.resultStatus != null) {
+                    owner.resultStatus.setText(owner.profileName + ": "
+                            + owner.resultCardCount + " منتجاً — جمع مستقل");
+                }
+                if (!displayedProductKeys.contains(globalKey)) {
+                    addLensProductCard(downloaded, productUrl);
+                    displayedProductKeys.add(globalKey);
+                }
+                updateGalleryStatusCounter();
             });
         });
+    }
+
+    private void addBrowserProductCard(BrowserSession owner, Bitmap bitmap, String url) {
+        if (owner == null || bitmap == null || owner.resultGrid == null) return;
+        if (owner.resultCardCount % 2 == 0) {
+            owner.currentRow = new LinearLayout(this);
+            owner.currentRow.setOrientation(LinearLayout.HORIZONTAL);
+            owner.resultGrid.addView(owner.currentRow,
+                    new LinearLayout.LayoutParams(-1, -2));
+        }
+        FrameLayout card = new FrameLayout(this);
+        android.graphics.drawable.GradientDrawable outline =
+                new android.graphics.drawable.GradientDrawable();
+        outline.setColor(0xFFFFFFFF);
+        outline.setCornerRadius(dp(9));
+        outline.setStroke(dp(1), 0xFFD5DAE3);
+        card.setBackground(outline);
+        card.setClipToOutline(true);
+        ImageView image = new ImageView(this);
+        image.setImageBitmap(bitmap);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        card.addView(image, new FrameLayout.LayoutParams(-1, dp(112)));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(116), 1f);
+        params.setMargins(dp(3), dp(3), dp(3), dp(3));
+        owner.currentRow.addView(card, params);
+        card.setOnClickListener(v -> openProductFromCard(url));
     }
 
     private String imageDedupKey(String imageUrl) {
@@ -1189,55 +1229,10 @@ public class MainActivity extends Activity {
         if (galleryStatus != null) updateGalleryStatusCounter();
     }
 
-    private void createLensJobResultSection(LensJob job) {
-        if (job == null || galleryGrid == null) return;
-        LinearLayout section = new LinearLayout(this);
-        section.setOrientation(LinearLayout.VERTICAL);
-        section.setPadding(dp(7), dp(8), dp(7), dp(10));
-        android.graphics.drawable.GradientDrawable background =
-                new android.graphics.drawable.GradientDrawable();
-        background.setColor(0xFFFFFFFF);
-        background.setCornerRadius(dp(12));
-        section.setBackground(background);
-        LinearLayout.LayoutParams sectionParams =
-                new LinearLayout.LayoutParams(-1, -2);
-        sectionParams.setMargins(dp(4), dp(5), dp(4), dp(8));
+    // Per-image sections are intentionally disabled: results belong to the
+    // owning isolated BrowserSession, while the unified gallery is separate.
+    private void createLensJobResultSection(LensJob job) { }
 
-        LinearLayout heading = new LinearLayout(this);
-        heading.setOrientation(LinearLayout.HORIZONTAL);
-        heading.setGravity(Gravity.CENTER_VERTICAL);
-        ImageView sourceImage = new ImageView(this);
-        sourceImage.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        sourceImage.setBackgroundColor(0xFFE8EBF0);
-        LinearLayout.LayoutParams imageParams =
-                new LinearLayout.LayoutParams(dp(54), dp(54));
-        imageParams.setMargins(0, 0, dp(10), 0);
-        heading.addView(sourceImage, imageParams);
-        try {
-            sourceImage.setImageURI(job.image);
-        } catch (Exception ignored) { }
-        TextView label = new TextView(this);
-        label.setText("نتائج الصورة " + (job.index + 1));
-        label.setTextSize(17);
-        label.setTypeface(null, Typeface.BOLD);
-        label.setTextColor(0xFF172033);
-        heading.addView(label, new LinearLayout.LayoutParams(0, -2, 1f));
-        section.addView(heading, new LinearLayout.LayoutParams(-1, -2));
-
-        TextView count = new TextView(this);
-        count.setText("جارٍ البحث عن المنتجات...");
-        count.setTextSize(12);
-        count.setTextColor(0xFF596579);
-        LinearLayout.LayoutParams countParams =
-                new LinearLayout.LayoutParams(-1, -2);
-        countParams.topMargin = dp(5);
-        section.addView(count, countParams);
-        job.resultGrid = new LinearLayout(this);
-        job.resultGrid.setOrientation(LinearLayout.VERTICAL);
-        section.addView(job.resultGrid, new LinearLayout.LayoutParams(-1, -2));
-        job.resultSection = section;
-        galleryGrid.addView(section, sectionParams);
-    }
 
     private void addLensProductCard(Bitmap bitmap,String url) {
         if(bitmap==null||galleryGrid==null)return;
