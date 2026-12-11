@@ -1121,8 +1121,8 @@ public class MainActivity extends Activity {
         // Keep the six visible Lens browser windows as the primary workspace.
         // The unified product gallery remains visible in a smaller lower panel.
         resultsRoot.addView(mainView,new LinearLayout.LayoutParams(-1,0,0.12f));
-        resultsRoot.addView(lensWindowsPanel,new LinearLayout.LayoutParams(-1,0,2.50f));
-        resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,0.85f));
+        resultsRoot.addView(lensWindowsPanel,new LinearLayout.LayoutParams(-1,0,0.65f));
+        resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,2.50f));
         resultsRoot.addView(productPanel,new LinearLayout.LayoutParams(-1,0,1));
         setContentView(resultsRoot);
     }
