@@ -203,6 +203,14 @@ public class MainActivity extends Activity {
         root.addView(choose, cp);
         choose.setOnClickListener(v -> pickImage());
 
+        Button extractLink = new Button(this);
+        extractLink.setText("استخراج صور من رابط");
+        LinearLayout.LayoutParams ep = new LinearLayout.LayoutParams(-1, -2);
+        ep.topMargin = 12;
+        root.addView(extractLink, ep);
+        extractLink.setOnClickListener(v ->
+                startActivity(new Intent(this, GalleryExtractorActivity.class)));
+
         progress = new ProgressBar(this);
         progress.setVisibility(View.GONE);
         LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(-2, -2);
