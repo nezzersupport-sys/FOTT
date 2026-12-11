@@ -951,12 +951,10 @@ public class MainActivity extends Activity {
     private void updateGalleryStatusCounter() {
         if (galleryStatus != null) {
             int total = 0;
-            for (BrowserSession session : browserSessions) {
-                if (session != null) total += session.resultCardCount;
-            }
+            for (LensJob job : lensJobs) total += job.resultCardCount;
             galleryCardCount = total;
-            galleryStatus.setText("المعرض الموحد: " + displayedProductKeys.size()
-                    + " منتجاً فريداً — عمليات البحث: " + lensJobs.size());
+            galleryStatus.setText("إجمالي النتائج: " + total
+                    + " — عمليات البحث: " + lensJobs.size());
         }
     }
 
@@ -998,47 +996,6 @@ public class MainActivity extends Activity {
         galleryGrid.setOrientation(LinearLayout.VERTICAL);
         scroll.addView(galleryGrid,new ScrollView.LayoutParams(-1,-2));
         galleryPanel.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-
-        // Six independent result workspaces, one for each isolated browser profile.
-        TextView browserResultsHeading = new TextView(this);
-        browserResultsHeading.setText("نتائج المتصفحات المستقلة — كل متصفح يجمع بطاقاته");
-        browserResultsHeading.setTextSize(17);
-        browserResultsHeading.setTypeface(null, Typeface.BOLD);
-        browserResultsHeading.setTextColor(0xFF172033);
-        galleryPanel.addView(browserResultsHeading, new LinearLayout.LayoutParams(-1, -2));
-        ScrollView browserResultsScroll = new ScrollView(this);
-        LinearLayout browserResultsList = new LinearLayout(this);
-        browserResultsList.setOrientation(LinearLayout.VERTICAL);
-        browserResultsScroll.addView(browserResultsList, new ScrollView.LayoutParams(-1, -2));
-        for (int browserIndex = 0; browserIndex < BROWSER_COUNT; browserIndex++) {
-            BrowserSession session = browserSessions[browserIndex];
-            if (session == null) continue;
-            LinearLayout section = new LinearLayout(this);
-            section.setOrientation(LinearLayout.VERTICAL);
-            section.setPadding(dp(6), dp(7), dp(6), dp(7));
-            android.graphics.drawable.GradientDrawable sectionBg = new android.graphics.drawable.GradientDrawable();
-            sectionBg.setColor(0xFFFFFFFF);
-            sectionBg.setCornerRadius(dp(10));
-            sectionBg.setStroke(dp(1), 0xFFD5DAE3);
-            section.setBackground(sectionBg);
-            TextView title = new TextView(this);
-            title.setText("المتصفح المستقل " + (browserIndex + 1));
-            title.setTextSize(15);
-            title.setTypeface(null, Typeface.BOLD);
-            title.setTextColor(0xFF172033);
-            section.addView(title, new LinearLayout.LayoutParams(-1, -2));
-            session.resultStatus = new TextView(this);
-            session.resultStatus.setText("في انتظار بدء جمع المنتجات...");
-            session.resultStatus.setTextSize(12);
-            session.resultStatus.setTextColor(0xFF596579);
-            section.addView(session.resultStatus, new LinearLayout.LayoutParams(-1, -2));
-            session.resultGrid = new LinearLayout(this);
-            session.resultGrid.setOrientation(LinearLayout.VERTICAL);
-            section.addView(session.resultGrid, new LinearLayout.LayoutParams(-1, -2));
-            session.resultSection = section;
-            browserResultsList.addView(section, new LinearLayout.LayoutParams(-1, -2));
-        }
-        galleryPanel.addView(browserResultsScroll, new LinearLayout.LayoutParams(-1, dp(250)));
 
         // Visible monitor for the real, independent Google Lens WebViews.
         lensWindowsPanel = new LinearLayout(this);
@@ -1082,23 +1039,6 @@ public class MainActivity extends Activity {
             setContentView(mainView);
         });
         galleryPanel.addView(newSearch,new LinearLayout.LayoutParams(-1,-2));
-
-        // Keep the six isolated browser sessions and all twelve Lens result
-        // WebViews available without reducing the default full-screen product
-        // gallery. The user can expand/collapse this live monitor on demand.
-        Button toggleLensMonitor = new Button(this);
-        toggleLensMonitor.setText("عرض المتصفحات الستة ونوافذ Lens الاثنتي عشرة");
-        lensWindowsPanel.setVisibility(View.GONE);
-        toggleLensMonitor.setOnClickListener(v -> {
-            boolean show = lensWindowsPanel.getVisibility() != View.VISIBLE;
-            lensWindowsPanel.setVisibility(show ? View.VISIBLE : View.GONE);
-            toggleLensMonitor.setText(show
-                    ? "إخفاء لوحة المتصفحات — العودة للنتائج"
-                    : "عرض المتصفحات الستة ونوافذ Lens الاثنتي عشرة");
-        });
-        galleryPanel.addView(toggleLensMonitor,new LinearLayout.LayoutParams(-1,-2));
-        galleryPanel.addView(lensWindowsPanel,new LinearLayout.LayoutParams(-1,dp(230)));
-
         productPanel=new LinearLayout(this);
         productPanel.setOrientation(LinearLayout.VERTICAL);
         productPanel.setVisibility(View.GONE);
@@ -1113,12 +1053,14 @@ public class MainActivity extends Activity {
         if (mainView.getParent() instanceof android.view.ViewGroup) {
             ((android.view.ViewGroup) mainView.getParent()).removeView(mainView);
         }
-        // Match the proven results-screen layout from run 48684998116:
-        // keep the main screen and product gallery as equal root panels.
-        // revealProductGallery() hides the main panel, allowing the gallery
-        // to occupy the full available screen without a Lens-monitor split.
-        resultsRoot.addView(mainView,new LinearLayout.LayoutParams(-1,0,1));
-        resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,1));
+        // Give the Lens monitor most of the screen: the previous 1.45 weight
+        // left a 190dp tile viewport that looked like only one row (two windows).
+        // The collected-results interface is the primary workspace. Keep the
+        // independent Lens browsers running in a compact monitor while results
+        // from all image jobs stream into their own sections below.
+        resultsRoot.addView(mainView,new LinearLayout.LayoutParams(-1,0,0.12f));
+        resultsRoot.addView(lensWindowsPanel,new LinearLayout.LayoutParams(-1,0,0.65f));
+        resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,2.50f));
         resultsRoot.addView(productPanel,new LinearLayout.LayoutParams(-1,0,1));
         setContentView(resultsRoot);
     }
