@@ -396,11 +396,11 @@ public class MainActivity extends Activity {
         }
 
         // The next batch gets a fresh cookie jar only after this batch's HTTP
-        // uploads have returned, and no sooner than 10 seconds after its start.
+        // uploads have returned, and no sooner than 3 seconds after its start.
         int nextStart = endIndex;
         if (nextStart < lensJobs.size()) {
             pendingNextBatchIndex = nextStart;
-            pendingNextBatchAt = batchStartedAt + 10000L;
+            pendingNextBatchAt = batchStartedAt + 3000L;
             pendingNextBatchGeneration = generation;
             uiHandler.postDelayed(this::tryStartNextLensBatch,
                     Math.max(0L, pendingNextBatchAt - System.currentTimeMillis()));
