@@ -22,6 +22,9 @@ import android.webkit.ValueCallback;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.CookieManager;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+import androidx.webkit.ProfileStore;
 import android.graphics.Typeface;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -67,11 +70,28 @@ public class MainActivity extends Activity {
     private final Set<String> pendingProductKeys = new LinkedHashSet<>();
     private final ArrayList<Uri> batchImages = new ArrayList<>();
     private final ArrayList<LensJob> lensJobs = new ArrayList<>();
+    // Six isolated browser profiles; each profile handles two images sequentially.
+    private static final int BROWSER_COUNT = 6;
+    private static final int IMAGES_PER_BROWSER = 2;
+    private static final int MAX_ACTIVE_LENS_RESULT_VIEWS = 12;
+    private final int[] browserNextSequence = new int[BROWSER_COUNT];
+    private final ArrayList<LensJob> pendingLensResultPages = new ArrayList<>();
+    // Keep the twelve most recent result WebViews visible.
+    private static final int MAX_RETAINED_LENS_WINDOWS = 12;
+    private final ArrayList<LensJob> retainedLensWindows = new ArrayList<>();
+    private LinearLayout lensWindowsPanel, lensWindowsGrid, currentLensWindowRow;
+    private TextView lensWindowsStatus;
+    private int lensWindowCount = 0;
     private int batchImageIndex = 0;
     private int batchImagesPrepared = 0;
     private int batchGeneration = 0;
     private boolean batchSearchActive = false;
     private final Object googleCookieLock = new Object();
+    // Card extraction runs in strict pairs of browser profiles: 0-1, 2-3, 4-5.
+    private final Object cardWaveLock = new Object();
+    private int activeCardWave = 0;
+    // Immutable cookie snapshot captured from the one master Lens session.
+    private String baseLensCookies = "";
 
     private final class LensJob {
         final Uri image;
@@ -86,8 +106,17 @@ public class MainActivity extends Activity {
         boolean resultPageStarted = false;
         boolean resultTimeoutScheduled = false;
         boolean uploadResponseReceived = false;
+        boolean resultQueued = false;
+        boolean resultViewActive = false;
+        String profileName;
+        CookieManager profileCookies;
+        BrowserSession browserSession;
+        boolean sessionReleased = false;
         String resultPageUrl;
+        String responseHtml;
         byte[] uploadImageBytes;
+        LinearLayout windowCard;
+        TextView windowStatus;
         int pollCount = 0;
         int stableBottomPolls = 0;
         int lastHeight = -1;
@@ -95,6 +124,52 @@ public class MainActivity extends Activity {
             this.image = image; this.index = index; this.generation = generation;
         }
     }
+
+    // A browser profile is shared by exactly two adjacent image jobs.
+    private final class BrowserProductCard {
+        final String localKey;
+        final String globalKey;
+        final String productUrl;
+        final String imageUrl;
+        Bitmap bitmap;
+        BrowserProductCard(String localKey, String globalKey, String productUrl,
+                           String imageUrl, Bitmap bitmap) {
+            this.localKey = localKey;
+            this.globalKey = globalKey;
+            this.productUrl = productUrl;
+            this.imageUrl = imageUrl;
+            this.bitmap = bitmap;
+        }
+    }
+
+    private final class BrowserSession {
+        final String profileName;
+        final int browserIndex;
+        final int expectedJobs;
+        final ExecutorService cardWorker = Executors.newSingleThreadExecutor();
+        boolean cardWaveDrained = false;
+        boolean cardTaskRunning = false;
+        int pendingCardTasks = 0;
+        final java.util.ArrayDeque<Runnable> waitingCardTasks = new java.util.ArrayDeque<>();
+        final ArrayList<BrowserProductCard> products = new ArrayList<>();
+        CookieManager cookies;
+        boolean initialized = false;
+        int releasedJobs = 0;
+        boolean deleted = false;
+        LinearLayout resultSection;
+        LinearLayout resultGrid;
+        LinearLayout currentRow;
+        TextView resultStatus;
+        int resultCardCount = 0;
+        final Set<String> displayedKeys = new LinkedHashSet<>();
+        final Set<String> pendingKeys = new LinkedHashSet<>();
+        BrowserSession(String profileName, int browserIndex, int expectedJobs) {
+            this.profileName = profileName;
+            this.browserIndex = browserIndex;
+            this.expectedJobs = expectedJobs;
+        }
+    }
+
     private ValueCallback<Uri[]> lensFileCallback;
 
     @Override public void onCreate(Bundle state) {
@@ -215,8 +290,9 @@ public class MainActivity extends Activity {
     private int batchWarmupStartIndex = -1;
     private int batchWarmupEndIndex = -1;
     private WebView batchWarmupView;
-    private int activeBatchPendingSearches = 0;
+    private int activeBatchPendingUploads = 0;
     private int pendingNextBatchIndex = -1;
+    private long pendingNextBatchAt = 0L;
     private int pendingNextBatchGeneration = -1;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private int lensPollCount = 0;
@@ -234,20 +310,18 @@ public class MainActivity extends Activity {
     private void search(List<Uri> images) {
         if (images == null || images.isEmpty()) return;
 
-        // Invalidate and destroy every view belonging to the previous batch.
+        // Invalidate old work and stop each old browser collector independently.
         batchSearchActive = false;
         batchGeneration++;
+        for (BrowserSession oldSession : browserSessions) {
+            if (oldSession != null) oldSession.cardWorker.shutdownNow();
+        }
         for (LensJob oldJob : new ArrayList<>(lensJobs)) {
-            if (oldJob.webView != null) {
-                oldJob.webView.stopLoading();
-                if (oldJob.webView.getParent() instanceof android.view.ViewGroup)
-                    ((android.view.ViewGroup) oldJob.webView.getParent()).removeView(oldJob.webView);
-                oldJob.webView.destroy();
-                oldJob.webView = null;
-            }
+            releaseLensJobSession(oldJob);
             oldJob.finished = true;
         }
         lensJobs.clear();
+        pendingLensResultPages.clear();
         if (lensSessionWebView != null) lensSessionWebView.stopLoading();
 
         batchImages.clear();
@@ -256,6 +330,8 @@ public class MainActivity extends Activity {
 
         batchImageIndex = 0;
         batchImagesPrepared = 0;
+        synchronized (cardWaveLock) { activeCardWave = 0; }
+        for (int i = 0; i < BROWSER_COUNT; i++) browserNextSequence[i] = 0;
         batchSearchActive = true;
         batchWarmupStarted = false;
         batchWarmupComplete = false;
@@ -265,14 +341,24 @@ public class MainActivity extends Activity {
         displayedProductKeys.clear();
         pendingProductKeys.clear();
         status.setText("جارٍ تجهيز جلسة البحث...");
+        for (int i = 0; i < BROWSER_COUNT; i++) {
+            int firstImage = i * IMAGES_PER_BROWSER;
+            int jobsForBrowser = Math.max(0,
+                    Math.min(IMAGES_PER_BROWSER, batchImages.size() - firstImage));
+            browserSessions[i] = jobsForBrowser == 0 ? null
+                    : new BrowserSession("lens_g" + batchGeneration + "_b" + (i + 1),
+                            i, jobsForBrowser);
+        }
         createProductGallery(0);
         if (resultsRoot == null) { finishBatchSearch(); return; }
 
         final int generation = batchGeneration;
         for (int i = 0; i < batchImages.size(); i++) {
-            lensJobs.add(new LensJob(batchImages.get(i), i, generation));
+            LensJob job = new LensJob(batchImages.get(i), i, generation);
+            lensJobs.add(job);
         }
-        // Prepare and retain every selected image locally before any timed upload begins.
+        // No total-image cap: create one queued LensJob and result section for every
+        // distinct selected URI. Upload scheduling drains the complete list.
         prepareBatchImages(generation);
     }
 
@@ -302,41 +388,25 @@ public class MainActivity extends Activity {
         }
     }
 
-    // Start each group of up to three images as a fresh Lens session.
-    // All images are already prepared; only session creation and upload are batched.
+    // Prepare every image locally, then create one Google Lens session.
+    // Uploads are strictly sequential: the next image starts as soon as the
+    // previous HTTP upload response returns. The cookie jar is kept throughout.
     private void beginBatchLensWarmup(int generation) {
         if (!batchSearchActive || generation != batchGeneration) return;
-        batchImageIndex = lensJobs.size(); // all batches are now scheduled
-        startLensBatch(generation, 0);
-    }
-
-    private void startLensBatch(int generation, int startIndex) {
-        if (!batchSearchActive || generation != batchGeneration) return;
-        if (startIndex >= lensJobs.size()) {
-            boolean allFinished = true;
-            for (LensJob job : lensJobs) if (!job.finished) { allFinished = false; break; }
-            if (allFinished) finishBatchSearch();
-            return;
-        }
-
-        final int endIndex = Math.min(startIndex + 3, lensJobs.size());
         batchWarmupStarted = true;
         batchWarmupComplete = false;
         batchCookiesCleared = false;
         batchWarmupGeneration = generation;
-        batchWarmupStartIndex = startIndex;
-        batchWarmupEndIndex = endIndex;
+        final long warmupStartedAt = System.currentTimeMillis();
 
         CookieManager cookies = CookieManager.getInstance();
         cookies.setAcceptCookie(true);
         cookies.removeAllCookies(removed -> {
             if (!batchSearchActive || generation != batchGeneration
-                    || generation != batchWarmupGeneration
-                    || startIndex != batchWarmupStartIndex) return;
+                    || generation != batchWarmupGeneration) return;
             cookies.flush();
             batchCookiesCleared = true;
 
-            // A separate warmup WebView belongs to this batch only.
             WebView warmup = new WebView(this);
             batchWarmupView = warmup;
             warmup.setVisibility(View.INVISIBLE);
@@ -352,27 +422,25 @@ public class MainActivity extends Activity {
                     if (!completed && url != null
                             && url.toLowerCase(java.util.Locale.US).contains("google.com")) {
                         completed = true;
-                        completeBatchLensWarmup(generation, startIndex, endIndex, warmup);
+                        completeBatchLensWarmup(generation, warmup);
                     }
                 }
             });
             warmup.loadUrl("https://lens.google.com/");
-            uiHandler.postDelayed(() -> completeBatchLensWarmup(generation, startIndex,
-                    endIndex, warmup), 5000);
+            uiHandler.postDelayed(() -> completeBatchLensWarmup(generation, warmup), 5000);
         });
     }
 
-    private void completeBatchLensWarmup(int generation, int startIndex, int endIndex,
-            WebView warmup) {
+    private void completeBatchLensWarmup(int generation, WebView warmup) {
         if (!batchSearchActive || generation != batchGeneration
                 || generation != batchWarmupGeneration
-                || startIndex != batchWarmupStartIndex
-                || endIndex != batchWarmupEndIndex
                 || !batchCookiesCleared || batchWarmupComplete) return;
 
         batchWarmupComplete = true;
         batchWarmupStarted = false;
         CookieManager.getInstance().flush();
+        baseLensCookies = CookieManager.getInstance().getCookie("https://lens.google.com");
+        if (baseLensCookies == null) baseLensCookies = "";
         if (warmup != null) {
             warmup.stopLoading();
             if (warmup.getParent() instanceof android.view.ViewGroup)
@@ -380,49 +448,147 @@ public class MainActivity extends Activity {
             warmup.destroy();
         }
         if (batchWarmupView == warmup) batchWarmupView = null;
+        batchImageIndex = 0;
+        status.setText("جارٍ إرسال الصور واحدة تلو الأخرى...");
+        startNextLensUpload(generation);
+    }
 
-        status.setText("جارٍ تشغيل دفعة البحث...");
-        activeBatchPendingSearches = 0;
-        for (int i = startIndex; i < endIndex; i++) {
-            LensJob job = lensJobs.get(i);
-            if (!isCurrentJob(job) || job.uploadImageBytes == null) continue;
-            createHiddenLensSession(job);
+    // Start one upload in each of the six browser profiles. Each browser then
+    // processes its second image before moving to its next pair in a later wave.
+    private void startNextLensUpload(int generation) {
+        if (!batchSearchActive || generation != batchGeneration || !batchWarmupComplete) return;
+        for (int browser = 0; browser < BROWSER_COUNT; browser++)
+            startNextLensUploadForBrowser(browser, generation);
+        maybeFinishBatchSearch();
+    }
+
+    private void startNextLensUploadForBrowser(int browser, int generation) {
+        if (!batchSearchActive || generation != batchGeneration || !batchWarmupComplete
+                || browser < 0 || browser >= BROWSER_COUNT) return;
+        while (true) {
+            int sequence = browserNextSequence[browser]++;
+            int index = (sequence / IMAGES_PER_BROWSER) * BROWSER_COUNT * IMAGES_PER_BROWSER
+                    + browser * IMAGES_PER_BROWSER + (sequence % IMAGES_PER_BROWSER);
+            if (index >= lensJobs.size()) {
+                maybeFinishBatchSearch();
+                return;
+            }
+            LensJob job = lensJobs.get(index);
+            if (job.finished || job.uploadImageBytes == null) continue;
             job.uploadStarted = true;
-            activeBatchPendingSearches++;
-            startLensUpload(job);
-        }
-
-        // Start the next batch as soon as all current Lens search requests return.
-        // The previous batch continues collecting cards in its own WebViews.
-        int nextStart = endIndex;
-        if (nextStart < lensJobs.size()) {
-            pendingNextBatchIndex = nextStart;
-            pendingNextBatchGeneration = generation;
-            tryStartNextLensBatch();
-        } else {
-            boolean allFinished = true;
-            for (LensJob job : lensJobs) if (!job.finished) { allFinished = false; break; }
-            if (allFinished) finishBatchSearch();
+            prepareLensJobSession(job, () -> startLensUpload(job));
+            return;
         }
     }
 
-    private void markLensSearchRequestFinished(LensJob job) {
+    private void markLensUploadResponseFinished(LensJob job) {
         if (job == null || job.uploadResponseReceived) return;
         job.uploadResponseReceived = true;
-        if (job.generation == batchGeneration && activeBatchPendingSearches > 0)
-            activeBatchPendingSearches--;
-        tryStartNextLensBatch();
+        int browser = (job.index / IMAGES_PER_BROWSER) % BROWSER_COUNT;
+        // Only this browser advances; its two images never overlap each other.
+        startNextLensUploadForBrowser(browser, job.generation);
     }
 
-    private void tryStartNextLensBatch() {
-        if (pendingNextBatchIndex < 0 || !batchSearchActive
-                || pendingNextBatchGeneration != batchGeneration
-                || activeBatchPendingSearches > 0) return;
-        int next = pendingNextBatchIndex;
-        int generation = pendingNextBatchGeneration;
-        pendingNextBatchIndex = -1;
-        pendingNextBatchGeneration = -1;
-        startLensBatch(generation, next);
+    private boolean allBrowserJobsDispatched() {
+        for (int browser = 0; browser < BROWSER_COUNT; browser++) {
+            int sequence = browserNextSequence[browser];
+            int nextIndex = (sequence / IMAGES_PER_BROWSER) * BROWSER_COUNT * IMAGES_PER_BROWSER
+                    + browser * IMAGES_PER_BROWSER + (sequence % IMAGES_PER_BROWSER);
+            if (nextIndex < lensJobs.size()) return false;
+        }
+        return true;
+    }
+
+    private void maybeFinishBatchSearch() {
+        if (!batchSearchActive || !allBrowserJobsDispatched()) return;
+        for (LensJob job : lensJobs) if (!job.finished) return;
+        if (activeCardWave < getCardWaveCount()) return;
+        finishBatchSearch();
+    }
+
+    private int getCardWaveCount() {
+        int lastBrowser = -1;
+        for (int i = 0; i < BROWSER_COUNT; i++)
+            if (browserSessions[i] != null) lastBrowser = i;
+        return lastBrowser < 0 ? 0 : (lastBrowser / 2) + 1;
+    }
+
+    // Queue card work without blocking a browser's single worker while its
+    // wave is waiting. This lets the previous pair drain completely.
+    private void dispatchBrowserCardTasks(BrowserSession session, int generation) {
+        if (session == null || !batchSearchActive || generation != batchGeneration) return;
+        Runnable next;
+        synchronized (session) {
+            if (session.cardTaskRunning || session.waitingCardTasks.isEmpty()) return;
+            final int wave;
+            synchronized (cardWaveLock) { wave = activeCardWave; }
+            if ((session.browserIndex / 2) > wave) return;
+            next = session.waitingCardTasks.pollFirst();
+            if (next == null) return;
+            session.cardTaskRunning = true;
+        }
+        try {
+            session.cardWorker.execute(next);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            synchronized (session) {
+                session.cardTaskRunning = false;
+                session.pendingCardTasks = Math.max(0, session.pendingCardTasks - 1);
+            }
+            scheduleCardWaveDrain(generation);
+        }
+    }
+
+    private void scheduleCardWaveDrain(int generation) {
+        if (!batchSearchActive || generation != batchGeneration) return;
+        final int wave;
+        synchronized (cardWaveLock) { wave = activeCardWave; }
+        if (wave >= getCardWaveCount()) return;
+
+        for (int browser = wave * 2; browser < Math.min(BROWSER_COUNT, wave * 2 + 2); browser++) {
+            BrowserSession session = browserSessions[browser];
+            if (session == null || session.cardWaveDrained) continue;
+            boolean browserJobsFinished = true;
+            for (LensJob item : lensJobs) {
+                if (((item.index / IMAGES_PER_BROWSER) % BROWSER_COUNT) == browser
+                        && !item.finished) {
+                    browserJobsFinished = false;
+                    break;
+                }
+            }
+            if (!browserJobsFinished) continue;
+            synchronized (session) {
+                if (session.pendingCardTasks != 0 || session.cardTaskRunning
+                        || !session.waitingCardTasks.isEmpty()) continue;
+                session.cardWaveDrained = true;
+            }
+        }
+        advanceCardWaveIfReady(generation);
+    }
+
+    private void advanceCardWaveIfReady(int generation) {
+        if (!batchSearchActive || generation != batchGeneration) return;
+        final int wave;
+        synchronized (cardWaveLock) { wave = activeCardWave; }
+        if (wave >= getCardWaveCount()) {
+            maybeFinishBatchSearch();
+            return;
+        }
+        for (int browser = wave * 2; browser < Math.min(BROWSER_COUNT, wave * 2 + 2); browser++) {
+            BrowserSession session = browserSessions[browser];
+            if (session != null && !session.cardWaveDrained) return;
+        }
+        synchronized (cardWaveLock) {
+            if (activeCardWave == wave) {
+                activeCardWave++;
+                cardWaveLock.notifyAll();
+            }
+        }
+        for (int browser = (wave + 1) * 2;
+                browser < Math.min(BROWSER_COUNT, (wave + 1) * 2 + 2); browser++) {
+            dispatchBrowserCardTasks(browserSessions[browser], generation);
+        }
+        scheduleCardWaveDrain(generation);
+        maybeFinishBatchSearch();
     }
 
     private void failBatchLensWarmup(int generation, String message) {
@@ -438,13 +604,7 @@ public class MainActivity extends Activity {
             batchWarmupView = null;
         }
         for (LensJob job : new ArrayList<>(lensJobs)) {
-            if (job.webView != null) {
-                job.webView.stopLoading();
-                if (job.webView.getParent() instanceof android.view.ViewGroup)
-                    ((android.view.ViewGroup) job.webView.getParent()).removeView(job.webView);
-                job.webView.destroy();
-                job.webView = null;
-            }
+            releaseLensJobSession(job);
             job.finished = true;
         }
         progress.setVisibility(View.GONE);
@@ -455,15 +615,18 @@ public class MainActivity extends Activity {
     // Each selected image owns an independent, hidden WebView.
     // All extracted product cards are added to the original shared full-screen gallery.
     private void createHiddenLensSession(LensJob job) {
-        WebView web = new WebView(this);
-        job.webView = web;
+        WebView web = job.webView;
+        if (web == null || job.profileCookies == null) {
+            finishLensJob(job, "جلسة نتائج الصورة غير جاهزة");
+            return;
+        }
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setLoadWithOverviewMode(true);
         settings.setUseWideViewPort(true);
         settings.setUserAgentString("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36");
-        CookieManager cookies = CookieManager.getInstance();
+        CookieManager cookies = job.profileCookies;
         cookies.setAcceptCookie(true);
         cookies.setAcceptThirdPartyCookies(web, true);
         web.addJavascriptInterface(new LensBridge(job), "LensResults");
@@ -501,10 +664,102 @@ public class MainActivity extends Activity {
                     finishLensJob(job, "صفحة نتائج Lens أعادت HTTP " + response.getStatusCode());
             }
         });
-        web.setVisibility(View.INVISIBLE);
-        web.setAlpha(0f);
-        resultsRoot.addView(web, new LinearLayout.LayoutParams(1, 1));
-        web.loadUrl("https://lens.google.com/");
+        // The per-image window is created as soon as its isolated profile exists,
+        // not after Google's upload response. This makes every selected image visible
+        // in the monitor while uploads continue sequentially.
+        if (job.windowCard == null) attachVisibleLensWindow(job, web);
+        job.resultViewActive = true;
+        // Open the result URL returned for this image directly. Its upload has
+        // already been acknowledged and its cookies stored before this point.
+        job.resultNavigationStarted = true;
+        // Restore the previously used Google navigation path. Rendering the raw
+        // upload response exposed Google's verification page in every result tile.
+        web.loadUrl(job.resultPageUrl);
+        uiHandler.postDelayed(() -> {
+            if (isCurrentJob(job) && !job.pollingStarted)
+                finishLensJob(job, "انتهت مهلة فتح نتائج Lens");
+        }, 60000);
+    }
+
+    private void attachVisibleLensWindow(LensJob job, WebView web) {
+        if (lensWindowsGrid == null || job == null || web == null) return;
+        if (currentLensWindowRow == null || (lensWindowCount % 2) == 0) {
+            currentLensWindowRow = new LinearLayout(this);
+            currentLensWindowRow.setOrientation(LinearLayout.HORIZONTAL);
+            lensWindowsGrid.addView(currentLensWindowRow,
+                    new LinearLayout.LayoutParams(-1, -2));
+        }
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(4), dp(4), dp(4), dp(4));
+        android.graphics.drawable.GradientDrawable bg =
+                new android.graphics.drawable.GradientDrawable();
+        bg.setColor(0xFFFFFFFF);
+        bg.setCornerRadius(dp(8));
+        bg.setStroke(dp(1), 0xFFD5DAE3);
+        card.setBackground(bg);
+        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(0, -2, 1f);
+        cardParams.setMargins(dp(2), dp(3), dp(2), dp(3));
+        TextView label = new TextView(this);
+        label.setText("المتصفح " + (((job.index / 2) % BROWSER_COUNT) + 1)
+                + " — الصورة " + ((job.index % 2) + 1) + " — Lens " + (job.index + 1));
+        label.setTextSize(12);
+        label.setTypeface(null, Typeface.BOLD);
+        label.setTextColor(0xFF263247);
+        card.addView(label, new LinearLayout.LayoutParams(-1, -2));
+        web.setVisibility(View.VISIBLE);
+        web.setAlpha(1f);
+        // Compact tiles let more independent Lens pages fit in the visible monitor.
+        card.addView(web, new LinearLayout.LayoutParams(-1, dp(125)));
+        // Keep at most twelve real result pages attached. Evict only completed pages.
+        while (retainedLensWindows.size() >= MAX_RETAINED_LENS_WINDOWS) {
+            LensJob evict = null;
+            for (LensJob candidate : retainedLensWindows) {
+                if (candidate.finished) { evict = candidate; break; }
+            }
+            if (evict == null) break;
+            retainedLensWindows.remove(evict);
+            if (evict.windowCard != null && evict.windowCard.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) evict.windowCard.getParent()).removeView(evict.windowCard);
+            releaseLensJobSession(evict);
+        }
+        currentLensWindowRow.addView(card, cardParams);
+        retainedLensWindows.add(job);
+        job.windowCard = card;
+        job.windowStatus = label;
+        lensWindowCount++;
+        updateLensWindowStatus();
+    }
+
+    private void updateLensWindowStatus() {
+        if (lensWindowsStatus == null) return;
+        int created = 0, active = 0, queued = 0, finished = 0;
+        for (LensJob item : lensJobs) {
+            if (item.webView != null || item.windowCard != null) created++;
+            if (item.resultViewActive) active++;
+            if (item.resultQueued) queued++;
+            if (item.finished) finished++;
+        }
+        lensWindowsStatus.setText("الصور: " + lensJobs.size()
+                + " | نوافذ أُنشئت: " + created
+                + " | مفتوحة: " + active
+                + " | بالانتظار: " + queued
+                + " | مكتملة: " + finished);
+    }
+
+    private void openPendingLensResultPages() {
+        if (!batchSearchActive) return;
+        int active = 0;
+        for (LensJob job : lensJobs)
+            if (!job.finished && job.resultViewActive) active++;
+        while (active < MAX_ACTIVE_LENS_RESULT_VIEWS && !pendingLensResultPages.isEmpty()) {
+            LensJob next = pendingLensResultPages.remove(0);
+            next.resultQueued = false;
+            if (!isCurrentJob(next) || next.finished || next.resultPageUrl == null
+                    || next.resultPageUrl.isEmpty()) continue;
+            createHiddenLensSession(next);
+            if (next.resultViewActive) active++;
+        }
     }
 
     private boolean isCurrentJob(LensJob job) {
@@ -512,20 +767,69 @@ public class MainActivity extends Activity {
                 && job.generation == batchGeneration && lensJobs.contains(job);
     }
 
+    private void destroyLensJobWebViewOnly(LensJob job) {
+        if (job == null) return;
+        if (job.webView != null) {
+            WebView view = job.webView;
+            view.stopLoading();
+            if (view.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) view.getParent()).removeView(view);
+            view.destroy();
+            job.webView = null;
+        }
+        job.resultViewActive = false;
+    }
+
+    private void releaseLensJobSession(LensJob job) {
+        if (job == null) return;
+        retainedLensWindows.remove(job);
+        destroyLensJobWebViewOnly(job);
+        BrowserSession session = job.browserSession;
+        if (session == null && (job.index % IMAGES_PER_BROWSER) == 1 && job.index > 0
+                && job.index - 1 < lensJobs.size())
+            session = lensJobs.get(job.index - 1).browserSession;
+        job.profileCookies = null;
+        if (session != null && !job.sessionReleased) {
+            job.sessionReleased = true;
+            session.releasedJobs++;
+            if (!session.deleted && session.releasedJobs >= session.expectedJobs) {
+                // Drain this browser's own card queue; it does not block other browsers.
+                session.cardWorker.shutdown();
+                try { ProfileStore.getInstance().deleteProfile(session.profileName); }
+                catch (Exception ignored) { }
+                session.deleted = true;
+            }
+        }
+        job.browserSession = session;
+        job.profileName = null;
+    }
+
     private void finishLensJob(LensJob job, String error) {
         if (job == null || job.finished) return;
         // Stop this Lens page after its collection window; already-added gallery
         // cards remain untouched and other image jobs continue independently.
-        if (job.webView != null) job.webView.stopLoading();
+        if (job.resultQueued) {
+            pendingLensResultPages.remove(job);
+            job.resultQueued = false;
+        }
+        if (job.windowStatus != null)
+            job.windowStatus.setText("Lens " + (job.index + 1) + " — انتهى جمع النتائج");
+        // Keep this completed result WebView attached so the user can inspect it.
+        // It no longer counts against active concurrency; the oldest completed
+        // window is evicted only when a ninth result page needs a display slot.
+        job.resultViewActive = false;
         job.finished = true;
+        scheduleCardWaveDrain(job.generation);
+        updateLensWindowStatus();
+        openPendingLensResultPages();
         if (error != null && galleryStatus != null)
             galleryStatus.setText("انتهى بحث " + (job.index + 1) + " مع تعذر جزئي: " + error);
         int finished = 0;
         for (LensJob item : lensJobs) if (item.finished) finished++;
         if (galleryStatus != null && finished < lensJobs.size())
             galleryStatus.setText("اكتمل " + finished + " من " + lensJobs.size() + " بحث — النتائج: " + galleryCardCount);
-        // Do not finish while there are images waiting for their scheduled batch.
-        if (batchImageIndex >= lensJobs.size() && finished == lensJobs.size()) finishBatchSearch();
+        // Finish only after all six browser queues have dispatched every image.
+        maybeFinishBatchSearch();
     }
 
     private void finishBatchSearch() {
@@ -536,6 +840,7 @@ public class MainActivity extends Activity {
         batchWarmupStarted = false;
         batchWarmupComplete = false;
         batchCookiesCleared = false;
+        pendingLensResultPages.clear();
         lensAutoFinishStarted = true;
         progress.setVisibility(View.GONE);
         choose.setEnabled(true);
@@ -558,40 +863,127 @@ public class MainActivity extends Activity {
         status.setText(message);
     }
 
+    // Give every image a dedicated WebView profile. Its initial cookies are copied
+    // from the master Lens session, while subsequent response cookies stay in this profile.
+    private void prepareLensJobSession(LensJob job, Runnable ready) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            finishLensJob(job, "إصدار Android System WebView لا يدعم الجلسات المستقلة");
+            startNextLensUploadForBrowser((job.index / IMAGES_PER_BROWSER) % BROWSER_COUNT, job.generation);
+            return;
+        }
+        try {
+            int browserIndex = (job.index / IMAGES_PER_BROWSER) % BROWSER_COUNT;
+            BrowserSession session = browserSessions[browserIndex];
+            boolean initializeProfile = (job.index % IMAGES_PER_BROWSER) == 0;
+            if (session == null || session.deleted) {
+                finishLensJob(job, "جلسة المتصفح المستقل غير متاحة");
+                startNextLensUploadForBrowser(browserIndex, job.generation);
+                return;
+            }
+            job.browserSession = session;
+            if (!initializeProfile && !session.initialized) {
+                finishLensJob(job, "تعذر استكمال جلسة المتصفح المشتركة");
+                startNextLensUploadForBrowser(browserIndex, job.generation);
+                return;
+            }
+
+            WebView web = new WebView(this);
+            // Profile assignment must be the first WebView operation.
+            WebViewCompat.setProfile(web, session.profileName);
+            job.webView = web;
+            job.profileName = session.profileName;
+            if (initializeProfile) {
+                session.cookies = WebViewCompat.getProfile(web).getCookieManager();
+                session.cookies.setAcceptCookie(true);
+            }
+            job.profileCookies = session.cookies;
+            attachVisibleLensWindow(job, web);
+            if (job.windowStatus != null)
+                job.windowStatus.setText("المتصفح " + (((job.index / 2) % BROWSER_COUNT) + 1)
+                        + " — الصورة " + ((job.index % 2) + 1) + " — تجهيز");
+
+            if (!initializeProfile) {
+                // The second WebView joins the same browser profile and cookie jar.
+                ready.run();
+                return;
+            }
+
+            WebViewCompat.getProfile(web).getWebStorage().deleteAllData();
+            session.cookies.removeAllCookies(removed -> {
+                if (!isCurrentJob(job)) return;
+                String snapshot = baseLensCookies == null ? "" : baseLensCookies.trim();
+                if (snapshot.isEmpty()) {
+                    session.cookies.flush();
+                    session.initialized = true;
+                    ready.run();
+                    return;
+                }
+                String[] pairs = snapshot.split(";\\s*");
+                final int[] remaining = {0};
+                for (String pair : pairs) if (pair != null && pair.contains("=")) remaining[0]++;
+                if (remaining[0] == 0) {
+                    session.cookies.flush();
+                    session.initialized = true;
+                    ready.run();
+                    return;
+                }
+                for (String pair : pairs) {
+                    if (pair == null || !pair.contains("=")) continue;
+                    session.cookies.setCookie("https://lens.google.com", pair, accepted -> {
+                        remaining[0]--;
+                        if (remaining[0] == 0 && isCurrentJob(job)) {
+                            session.cookies.flush();
+                            session.initialized = true;
+                            ready.run();
+                        }
+                    });
+                }
+            });
+        } catch (Exception e) {
+            finishLensJob(job, "تعذر إنشاء جلسة المتصفح المستقلة: " + safeMessage(e));
+            startNextLensUploadForBrowser((job.index / IMAGES_PER_BROWSER) % BROWSER_COUNT, job.generation);
+        }
+    }
+
     private void startLensUpload(LensJob job) {
-        CookieManager.getInstance().flush();
+        if (job.profileCookies == null) {
+            finishLensJob(job, "جلسة الصورة غير جاهزة");
+            return;
+        }
+        job.profileCookies.flush();
         worker.execute(() -> {
             try {
-                SearchResult result = googleLensSearch(job.uploadImageBytes);
+                SearchResult result = googleLensSearch(job.uploadImageBytes, job.profileCookies);
+                // Release the prepared JPEG as soon as this browser's upload completes.
+                job.uploadImageBytes = null;
                 runOnUiThread(() -> {
-                    if (!isCurrentJob(job)) {
-                        markLensSearchRequestFinished(job);
-                        return;
-                    }
+                    markLensUploadResponseFinished(job);
+                    if (!isCurrentJob(job)) return;
                     collectedLensLinks.addAll(result.aliexpressUrls);
                     job.resultsLoaded = true;
                     job.resultPageUrl = result.resultsPage;
-                    if (job.webView != null && result.resultsPage != null
-                            && !result.resultsPage.isEmpty()) {
-                        // Start this result page before allowing the next batch to reset cookies.
-                        job.webView.stopLoading();
-                        job.resultNavigationStarted = true;
-                        job.webView.loadUrl(result.resultsPage);
-                        // Also guard against a result navigation that never completes.
-                        uiHandler.postDelayed(() -> {
-                            if (isCurrentJob(job) && !job.pollingStarted)
-                                finishLensJob(job, "انتهت مهلة فتح نتائج Lens");
-                        }, 60000);
+                    // The response HTML is not needed after extracting the result URL.
+                    job.responseHtml = null;
+                    if (result.resultsPage != null && !result.resultsPage.isEmpty()) {
+                        // The HTTP upload is complete; queue its independent result page.
+                        // The next image upload is already allowed to start, while no more
+                        // than MAX_ACTIVE_LENS_RESULT_VIEWS result WebViews remain active.
+                        if (!job.resultQueued) {
+                            job.resultQueued = true;
+                            pendingLensResultPages.add(job);
+                        }
+                        updateLensWindowStatus();
+                        openPendingLensResultPages();
                     } else {
                         finishLensJob(job, "لم يُرجع Google رابط نتائج صالحًا");
                     }
-                    markLensSearchRequestFinished(job);
                 });
             } catch (Exception e) {
+                job.uploadImageBytes = null;
                 String error = safeMessage(e);
                 runOnUiThread(() -> {
+                    markLensUploadResponseFinished(job);
                     finishLensJob(job, error);
-                    markLensSearchRequestFinished(job);
                 });
             }
         });
@@ -616,7 +1008,6 @@ public class MainActivity extends Activity {
                         for (String productUrl : parsed.aliexpressUrls) {
                             if (imageUrl.isEmpty()) continue;
                             collectedLensLinks.add(productUrl);
-                            revealProductGallery();
                             queueLensProductCard(job, productUrl, imageUrl);
                         }
                     }
@@ -667,6 +1058,9 @@ public class MainActivity extends Activity {
             } catch(Exception ignored) { }
             if(galleryStatus!=null) updateGalleryStatusCounter();
             if(job.stableBottomPolls>=10) {
+                // Match the proven collector: Lens may append more products after
+                // a pause at the bottom, so keep polling until the 60-second
+                // collection timeout instead of closing this result page early.
                 uiHandler.postDelayed(() -> pollLensDom(job),5000);
             } else {
                 uiHandler.postDelayed(() -> pollLensDom(job),1200);
@@ -680,7 +1074,10 @@ public class MainActivity extends Activity {
 
     private void updateGalleryStatusCounter() {
         if (galleryStatus != null) {
-            galleryStatus.setText("نتائج البحث الجارية: " + galleryCardCount);
+            int total = displayedProductKeys.size();
+            galleryCardCount = total;
+            galleryStatus.setText("إجمالي النتائج: " + total
+                    + " — عمليات البحث: " + lensJobs.size());
         }
     }
 
@@ -691,6 +1088,8 @@ public class MainActivity extends Activity {
         private int dp(int value) {
         return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
     }
+
+    private final BrowserSession[] browserSessions = new BrowserSession[BROWSER_COUNT];
 
     private void createProductGallery(int total) {
         galleryCardCount = 0;
@@ -720,19 +1119,35 @@ public class MainActivity extends Activity {
         galleryGrid.setOrientation(LinearLayout.VERTICAL);
         scroll.addView(galleryGrid,new ScrollView.LayoutParams(-1,-2));
         galleryPanel.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+
+        // Visible monitor for the real, independent Google Lens WebViews.
+        lensWindowsPanel = new LinearLayout(this);
+        lensWindowsPanel.setOrientation(LinearLayout.VERTICAL);
+        lensWindowsPanel.setPadding(dp(5), dp(4), dp(5), dp(4));
+        TextView lensWindowsHeading = new TextView(this);
+        lensWindowsHeading.setText("6 متصفحات مستقلة — صورتان لكل متصفح (12 نافذة بحث)");
+        lensWindowsHeading.setTextSize(15);
+        lensWindowsHeading.setTypeface(null, Typeface.BOLD);
+        lensWindowsHeading.setTextColor(0xFF172033);
+        lensWindowsPanel.addView(lensWindowsHeading, new LinearLayout.LayoutParams(-1, -2));
+        lensWindowsStatus = new TextView(this);
+        lensWindowsStatus.setTextSize(12);
+        lensWindowsStatus.setTextColor(0xFF596579);
+        lensWindowsPanel.addView(lensWindowsStatus, new LinearLayout.LayoutParams(-1, -2));
+        ScrollView lensWindowsScroll = new ScrollView(this);
+        lensWindowsGrid = new LinearLayout(this);
+        lensWindowsGrid.setOrientation(LinearLayout.VERTICAL);
+        lensWindowsScroll.addView(lensWindowsGrid, new ScrollView.LayoutParams(-1, -2));
+        lensWindowsPanel.addView(lensWindowsScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        currentLensWindowRow = null;
+        lensWindowCount = 0;
         Button newSearch=new Button(this);
         newSearch.setText("البحث عن صورة أخرى");
         newSearch.setOnClickListener(v->{
             batchSearchActive = false;
             batchImages.clear();
             for (LensJob job : new ArrayList<>(lensJobs)) {
-                if (job.webView != null) {
-                    job.webView.stopLoading();
-                    if (job.webView.getParent() instanceof android.view.ViewGroup)
-                        ((android.view.ViewGroup) job.webView.getParent()).removeView(job.webView);
-                    job.webView.destroy();
-                    job.webView = null;
-                }
+                releaseLensJobSession(job);
                 job.finished = true;
             }
             lensJobs.clear();
@@ -761,8 +1176,14 @@ public class MainActivity extends Activity {
         if (mainView.getParent() instanceof android.view.ViewGroup) {
             ((android.view.ViewGroup) mainView.getParent()).removeView(mainView);
         }
-        resultsRoot.addView(mainView,new LinearLayout.LayoutParams(-1,0,1));
-        resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,1));
+        // Give the Lens monitor most of the screen: the previous 1.45 weight
+        // left a 190dp tile viewport that looked like only one row (two windows).
+        // The collected-results interface is the primary workspace. Keep the
+        // independent Lens browsers running in a compact monitor while results
+        // from all image jobs stream into their own sections below.
+        resultsRoot.addView(mainView,new LinearLayout.LayoutParams(-1,0,0.12f));
+        resultsRoot.addView(lensWindowsPanel,new LinearLayout.LayoutParams(-1,0,0.65f));
+        resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,2.50f));
         resultsRoot.addView(productPanel,new LinearLayout.LayoutParams(-1,0,1));
         setContentView(resultsRoot);
     }
@@ -778,20 +1199,22 @@ public class MainActivity extends Activity {
         }
     }
 
+    // Each browser owns an independent card collector and image-download worker.
+    // Only aggregateBrowserProductCard writes into the single shared gallery.
     private void queueLensProductCard(LensJob job, String productUrl, String lensImageUrl) {
-        if (job == null || job.generation != batchGeneration
+        if (job == null || job.browserSession == null || job.generation != batchGeneration
                 || productUrl == null || productUrl.isEmpty()
                 || lensImageUrl == null || lensImageUrl.isEmpty()) return;
-        final String key = productUrl + "|" + lensImageUrl;
-        // Reserve only while a download is in flight. A failed download must
-        // not poison the permanent displayed-key set and block a later retry.
-        if (displayedProductKeys.contains(key) || !pendingProductKeys.add(key)) return;
+        final BrowserSession owner = job.browserSession;
+        final String localKey = productUrl + "|" + imageDedupKey(lensImageUrl);
+        final String globalKey = localKey;
+        if (owner.displayedKeys.contains(localKey) || !owner.pendingKeys.add(localKey)) return;
         final int generation = job.generation;
-        imageLoader.execute(() -> {
+        Runnable cardTask = () -> {
             Bitmap bitmap = null;
             for (int attempt = 0; attempt < 3 && bitmap == null; attempt++) {
                 if (attempt > 0) {
-                    try { Thread.sleep(700L * attempt); }
+                    try { Thread.sleep(350L * attempt); }
                     catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
                         break;
@@ -801,23 +1224,54 @@ public class MainActivity extends Activity {
             }
             final Bitmap downloaded = bitmap;
             runOnUiThread(() -> {
-                pendingProductKeys.remove(key);
-                // A late download from an older search must never enter the
-                // currently visible gallery.
-                if (generation != batchGeneration || job.generation != generation) {
-                    if (downloaded != null && !downloaded.isRecycled()) downloaded.recycle();
-                    return;
+                try {
+                    owner.pendingKeys.remove(localKey);
+                    if (generation != batchGeneration || job.generation != generation) {
+                        if (downloaded != null && !downloaded.isRecycled()) downloaded.recycle();
+                        return;
+                    }
+                    if (downloaded == null || owner.displayedKeys.contains(localKey)) {
+                        if (downloaded != null && !downloaded.isRecycled()) downloaded.recycle();
+                        return;
+                    }
+
+                    // Browser-local card creation happens before the shared aggregation step.
+                    BrowserProductCard product = new BrowserProductCard(
+                            localKey, globalKey, productUrl, lensImageUrl, downloaded);
+                    owner.products.add(product);
+                    owner.displayedKeys.add(localKey);
+                    owner.resultCardCount++;
+                    if (owner.resultStatus != null) {
+                        owner.resultStatus.setText(owner.profileName + ": "
+                                + owner.resultCardCount + " منتجاً — جمع مستقل");
+                    }
+                    aggregateBrowserProductCard(product);
+                    product.bitmap = null;
+                    updateGalleryStatusCounter();
+                } finally {
+                    synchronized (owner) {
+                        owner.cardTaskRunning = false;
+                        owner.pendingCardTasks = Math.max(0, owner.pendingCardTasks - 1);
+                    }
+                    dispatchBrowserCardTasks(owner, generation);
+                    scheduleCardWaveDrain(generation);
                 }
-                if (downloaded == null) return; // eligible for a future retry
-                if (displayedProductKeys.contains(key)) {
-                    downloaded.recycle();
-                    return;
-                }
-                addLensProductCard(downloaded, productUrl);
-                // Mark displayed only after the card was actually inserted.
-                displayedProductKeys.add(key);
             });
-        });
+        };
+        synchronized (owner) {
+            owner.pendingCardTasks++;
+            owner.waitingCardTasks.addLast(cardTask);
+        }
+        dispatchBrowserCardTasks(owner, generation);
+    }
+
+    // The only shared stage: deduplicate completed browser cards and append them
+    // to the one visible product gallery. Browser collectors never wait on each other.
+    private void aggregateBrowserProductCard(BrowserProductCard product) {
+        if (product == null || product.bitmap == null || product.bitmap.isRecycled()) return;
+        if (!displayedProductKeys.add(product.globalKey)) return;
+        addLensProductCard(product.bitmap, product.productUrl);
+        product.bitmap = null;
     }
 
     private String imageDedupKey(String imageUrl) {
@@ -838,6 +1292,11 @@ public class MainActivity extends Activity {
         galleryPanel.setVisibility(View.VISIBLE);
         if (galleryStatus != null) updateGalleryStatusCounter();
     }
+
+    // Per-image sections are intentionally disabled: results belong to the
+    // owning isolated BrowserSession, while the unified gallery is separate.
+    private void createLensJobResultSection(LensJob job) { }
+
 
     private void addLensProductCard(Bitmap bitmap,String url) {
         if(bitmap==null||galleryGrid==null)return;
@@ -873,7 +1332,7 @@ public class MainActivity extends Activity {
         if(galleryStatus!=null)updateGalleryStatusCounter();
     }
 
-        // Compatibility wrapper for the unused legacy candidate flow.
+    // Compatibility wrapper for the unused legacy candidate flow.
     private void addProductImageCard(Bitmap bitmap, String url) {
         addLensProductCard(bitmap, url);
     }
@@ -951,14 +1410,13 @@ public class MainActivity extends Activity {
         }
     }
 
-    private SearchResult googleLensSearch(byte[] imageBytes) throws Exception {
+    private SearchResult googleLensSearch(byte[] imageBytes, CookieManager googleCookies) throws Exception {
         if (imageBytes == null || imageBytes.length == 0) throw new Exception("الصورة غير جاهزة للرفع");
         Exception lastError = null;
         for (int attempt = 1; attempt <= 3; attempt++) {
             HttpURLConnection c = null;
             try {
                 c = (HttpURLConnection) new URL("https://lens.google.com/v3/upload?q=AliExpress").openConnection();
-                CookieManager googleCookies = CookieManager.getInstance();
                 String existingCookies = googleCookies.getCookie("https://lens.google.com");
                 if (existingCookies != null && !existingCookies.isEmpty()) {
                     c.setRequestProperty("Cookie", existingCookies);
