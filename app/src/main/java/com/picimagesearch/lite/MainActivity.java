@@ -67,6 +67,10 @@ public class MainActivity extends Activity {
     private final Set<String> pendingProductKeys = new LinkedHashSet<>();
     private final ArrayList<Uri> batchImages = new ArrayList<>();
     private final ArrayList<LensJob> lensJobs = new ArrayList<>();
+    // Keep only two Google result WebViews alive at once; queued result URLs
+    // are opened as earlier searches finish, avoiding renderer/memory exhaustion.
+    private static final int MAX_ACTIVE_LENS_RESULT_VIEWS = 2;
+    private final ArrayList<LensJob> pendingLensResultPages = new ArrayList<>();
     private int batchImageIndex = 0;
     private int batchImagesPrepared = 0;
     private int batchGeneration = 0;
@@ -86,6 +90,7 @@ public class MainActivity extends Activity {
         boolean resultPageStarted = false;
         boolean resultTimeoutScheduled = false;
         boolean uploadResponseReceived = false;
+        boolean resultQueued = false;
         String resultPageUrl;
         byte[] uploadImageBytes;
         LinearLayout resultSection;
@@ -255,6 +260,7 @@ public class MainActivity extends Activity {
             oldJob.finished = true;
         }
         lensJobs.clear();
+        pendingLensResultPages.clear();
         if (lensSessionWebView != null) lensSessionWebView.stopLoading();
 
         batchImages.clear();
@@ -379,7 +385,6 @@ public class MainActivity extends Activity {
         while (batchImageIndex < lensJobs.size()) {
             LensJob job = lensJobs.get(batchImageIndex++);
             if (job.finished || job.uploadImageBytes == null) continue;
-            createHiddenLensSession(job);
             job.uploadStarted = true;
             startLensUpload(job);
             return;
@@ -479,7 +484,29 @@ public class MainActivity extends Activity {
         web.setVisibility(View.INVISIBLE);
         web.setAlpha(0f);
         resultsRoot.addView(web, new LinearLayout.LayoutParams(1, 1));
-        web.loadUrl("https://lens.google.com/");
+        // Open the result URL returned for this image directly. Its upload has
+        // already been acknowledged and its cookies stored before this point.
+        job.resultNavigationStarted = true;
+        web.loadUrl(job.resultPageUrl);
+        uiHandler.postDelayed(() -> {
+            if (isCurrentJob(job) && !job.pollingStarted)
+                finishLensJob(job, "انتهت مهلة فتح نتائج Lens");
+        }, 60000);
+    }
+
+    private void openPendingLensResultPages() {
+        if (!batchSearchActive) return;
+        int active = 0;
+        for (LensJob job : lensJobs)
+            if (!job.finished && job.webView != null) active++;
+        while (active < MAX_ACTIVE_LENS_RESULT_VIEWS && !pendingLensResultPages.isEmpty()) {
+            LensJob next = pendingLensResultPages.remove(0);
+            next.resultQueued = false;
+            if (!isCurrentJob(next) || next.finished || next.resultPageUrl == null
+                    || next.resultPageUrl.isEmpty()) continue;
+            createHiddenLensSession(next);
+            active++;
+        }
     }
 
     private boolean isCurrentJob(LensJob job) {
@@ -491,8 +518,20 @@ public class MainActivity extends Activity {
         if (job == null || job.finished) return;
         // Stop this Lens page after its collection window; already-added gallery
         // cards remain untouched and other image jobs continue independently.
-        if (job.webView != null) job.webView.stopLoading();
+        if (job.resultQueued) {
+            pendingLensResultPages.remove(job);
+            job.resultQueued = false;
+        }
+        if (job.webView != null) {
+            WebView finishedView = job.webView;
+            finishedView.stopLoading();
+            if (finishedView.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) finishedView.getParent()).removeView(finishedView);
+            finishedView.destroy();
+            job.webView = null;
+        }
         job.finished = true;
+        openPendingLensResultPages();
         if (error != null && galleryStatus != null)
             galleryStatus.setText("انتهى بحث " + (job.index + 1) + " مع تعذر جزئي: " + error);
         int finished = 0;
@@ -511,6 +550,7 @@ public class MainActivity extends Activity {
         batchWarmupStarted = false;
         batchWarmupComplete = false;
         batchCookiesCleared = false;
+        pendingLensResultPages.clear();
         lensAutoFinishStarted = true;
         progress.setVisibility(View.GONE);
         choose.setEnabled(true);
@@ -544,17 +584,15 @@ public class MainActivity extends Activity {
                     collectedLensLinks.addAll(result.aliexpressUrls);
                     job.resultsLoaded = true;
                     job.resultPageUrl = result.resultsPage;
-                    if (job.webView != null && result.resultsPage != null
-                            && !result.resultsPage.isEmpty()) {
-                        // Stop the initial Lens home navigation before opening this result.
-                        job.webView.stopLoading();
-                        job.resultNavigationStarted = true;
-                        job.webView.loadUrl(result.resultsPage);
-                        // Also guard against a result navigation that never completes.
-                        uiHandler.postDelayed(() -> {
-                            if (isCurrentJob(job) && !job.pollingStarted)
-                                finishLensJob(job, "انتهت مهلة فتح نتائج Lens");
-                        }, 60000);
+                    if (result.resultsPage != null && !result.resultsPage.isEmpty()) {
+                        // The HTTP upload is complete; queue its independent result page.
+                        // The next image upload is already allowed to start, while no more
+                        // than two Lens result WebViews remain active at the same time.
+                        if (!job.resultQueued) {
+                            job.resultQueued = true;
+                            pendingLensResultPages.add(job);
+                        }
+                        openPendingLensResultPages();
                     } else {
                         finishLensJob(job, "لم يُرجع Google رابط نتائج صالحًا");
                     }
@@ -639,7 +677,10 @@ public class MainActivity extends Activity {
             } catch(Exception ignored) { }
             if(galleryStatus!=null) updateGalleryStatusCounter();
             if(job.stableBottomPolls>=10) {
-                uiHandler.postDelayed(() -> pollLensDom(job),5000);
+                // The page stayed at the bottom without loading new content; release
+                // this renderer so the next queued image can be searched.
+                finishLensJob(job, null);
+                return;
             } else {
                 uiHandler.postDelayed(() -> pollLensDom(job),1200);
             }
