@@ -495,7 +495,7 @@ public class MainActivity extends Activity {
                     job.resultTimeoutScheduled = true;
                     uiHandler.postDelayed(() -> {
                         if (isCurrentJob(job)) finishLensJob(job, null);
-                    }, 15000);
+                    }, 30000);
                 }
                 pollLensDom(job);
             }
@@ -591,7 +591,7 @@ public class MainActivity extends Activity {
                         uiHandler.postDelayed(() -> {
                             if (isCurrentJob(job) && !job.pollingStarted)
                                 finishLensJob(job, "انتهت مهلة فتح نتائج Lens");
-                        }, 15000);
+                        }, 30000);
                     } else {
                         finishLensJob(job, "لم يُرجع Google رابط نتائج صالحًا");
                     }
