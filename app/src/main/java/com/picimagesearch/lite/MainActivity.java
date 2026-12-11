@@ -543,7 +543,7 @@ public class MainActivity extends Activity {
             retainedLensWindows.remove(evict);
             if (evict.windowCard != null && evict.windowCard.getParent() instanceof android.view.ViewGroup)
                 ((android.view.ViewGroup) evict.windowCard.getParent()).removeView(evict.windowCard);
-            destroyLensJobWebViewOnly(evict);
+            releaseLensJobSession(evict);
         }
         currentLensWindowRow.addView(card, cardParams);
         retainedLensWindows.add(job);
