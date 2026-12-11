@@ -316,7 +316,6 @@ public class MainActivity extends Activity {
         for (int i = 0; i < batchImages.size(); i++) {
             LensJob job = new LensJob(batchImages.get(i), i, generation);
             lensJobs.add(job);
-            createLensJobResultSection(job);
         }
         // No total-image cap: create one queued LensJob and result section for every
         // distinct selected URI. Upload scheduling drains the complete list.
@@ -880,7 +879,6 @@ public class MainActivity extends Activity {
                         for (String productUrl : parsed.aliexpressUrls) {
                             if (imageUrl.isEmpty()) continue;
                             collectedLensLinks.add(productUrl);
-                            revealProductGallery();
                             queueLensProductCard(job, productUrl, imageUrl);
                         }
                     }
@@ -1075,9 +1073,10 @@ public class MainActivity extends Activity {
         if (job == null || job.generation != batchGeneration
                 || productUrl == null || productUrl.isEmpty()
                 || lensImageUrl == null || lensImageUrl.isEmpty()) return;
-        final String key = productUrl + "|" + imageDedupKey(lensImageUrl);
-        // Deduplicate only inside this image's independent search.
-        if (job.displayedKeys.contains(key) || !job.pendingKeys.add(key)) return;
+        final String key = productUrl + "|" + lensImageUrl;
+        // Reserve only while a download is in flight. A failed download must
+        // not poison the permanent displayed-key set and block a later retry.
+        if (displayedProductKeys.contains(key) || !pendingProductKeys.add(key)) return;
         final int generation = job.generation;
         imageLoader.execute(() -> {
             Bitmap bitmap = null;
@@ -1093,7 +1092,7 @@ public class MainActivity extends Activity {
             }
             final Bitmap downloaded = bitmap;
             runOnUiThread(() -> {
-                job.pendingKeys.remove(key);
+                pendingProductKeys.remove(key);
                 // A late download from an older search must never enter the
                 // currently visible gallery.
                 if (generation != batchGeneration || job.generation != generation) {
@@ -1101,14 +1100,16 @@ public class MainActivity extends Activity {
                     return;
                 }
                 if (downloaded == null) return; // eligible for a future retry
-                if (job.displayedKeys.contains(key)) {
+                if (displayedProductKeys.contains(key)) {
                     downloaded.recycle();
                     return;
                 }
-                addLensProductCard(job, downloaded, productUrl);
-                // Mark displayed only after this job's card was inserted.
-                job.displayedKeys.add(key);
+                addLensProductCard(downloaded, productUrl);
+                // Mark displayed only after the card was actually inserted.
+                displayedProductKeys.add(key);
             });
+        });
+    });
         });
     }
 
@@ -1181,41 +1182,38 @@ public class MainActivity extends Activity {
         galleryGrid.addView(section, sectionParams);
     }
 
-    private void addLensProductCard(LensJob job, Bitmap bitmap, String url) {
-        if (job == null || bitmap == null || job.resultGrid == null) return;
+    private void addLensProductCard(Bitmap bitmap,String url) {
+        if(bitmap==null||galleryGrid==null)return;
         revealProductGallery();
-        if (job.resultCardCount % 2 == 0) {
-            job.currentRow = new LinearLayout(this);
-            job.currentRow.setOrientation(LinearLayout.HORIZONTAL);
-            job.resultGrid.addView(job.currentRow,
-                    new LinearLayout.LayoutParams(-1, -2));
+        if(galleryCardCount%2==0){
+            currentGalleryRow=new LinearLayout(this);
+            currentGalleryRow.setOrientation(LinearLayout.HORIZONTAL);
+            galleryGrid.addView(currentGalleryRow,new LinearLayout.LayoutParams(-1,-2));
         }
-        FrameLayout card = new FrameLayout(this);
+        FrameLayout card=new FrameLayout(this);
         android.graphics.drawable.GradientDrawable cardOutline =
                 new android.graphics.drawable.GradientDrawable();
         cardOutline.setColor(0xFFFFFFFF);
         cardOutline.setCornerRadius(dp(14));
-        cardOutline.setStroke(dp(2), 0xFFE53935);
+        cardOutline.setStroke(dp(3), 0xFFE53935);
         card.setBackground(cardOutline);
         card.setClipToOutline(true);
         card.setElevation(dp(2));
-        ImageView image = new ImageView(this);
+        ImageView image=new ImageView(this);
         image.setImageBitmap(bitmap);
         image.setScaleType(ImageView.ScaleType.CENTER_CROP);
         image.setBackgroundColor(0xFFE8EBF0);
-        card.addView(image, new FrameLayout.LayoutParams(-1, -1));
-        LinearLayout.LayoutParams params =
-                new LinearLayout.LayoutParams(0, dp(174), 1f);
-        params.setMargins(dp(5), dp(4), dp(5), dp(4));
-        job.currentRow.addView(card, params);
+        card.addView(image,new FrameLayout.LayoutParams(-1,-1));
+        LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(0,dp(174),1f);
+        params.setMargins(dp(5),dp(4),dp(5),dp(4));
+        currentGalleryRow.addView(card,params);
+        // Open the already-canonical product URL immediately on tap.
+        // No reachability request or preflight check is performed.
         card.setOnClickListener(v -> openProductFromCard(url));
-        job.resultCardCount++;
-        if (job.resultSection != null && job.resultSection.getChildCount() > 1) {
-            View countView = job.resultSection.getChildAt(1);
-            if (countView instanceof TextView)
-                ((TextView) countView).setText("النتائج المكتشفة: " + job.resultCardCount);
-        }
-        updateGalleryStatusCounter();
+        // Keep each row at two weighted slots. A temporary spacer after
+        // the first card changes row measurement when the next card arrives.
+        galleryCardCount++;
+        if(galleryStatus!=null)updateGalleryStatusCounter();
     }
 
     // Compatibility wrapper for the unused legacy candidate flow.
