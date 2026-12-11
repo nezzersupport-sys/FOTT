@@ -36,6 +36,7 @@ import java.net.URL;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.LinkedHashSet;
@@ -325,6 +326,11 @@ public class MainActivity extends Activity {
 
         batchImages.clear();
         for (Uri uri : images) if (uri != null && !batchImages.contains(uri)) batchImages.add(uri);
+        if (batchImages.size() > 10) {
+            // Select a random sample of ten distinct images; never upload more than ten.
+            Collections.shuffle(batchImages);
+            while (batchImages.size() > 10) batchImages.remove(batchImages.size() - 1);
+        }
         if (batchImages.isEmpty()) return;
 
         batchImageIndex = 0;
@@ -362,8 +368,8 @@ public class MainActivity extends Activity {
             LensJob job = new LensJob(batchImages.get(i), i, generation);
             lensJobs.add(job);
         }
-        // No total-image cap: create one queued LensJob and result section for every
-        // distinct selected URI. Upload scheduling drains the complete list.
+        // At most ten distinct images are queued; when more were selected,
+        // search() has already chosen a random sample of ten.
         prepareBatchImages(generation);
     }
 
