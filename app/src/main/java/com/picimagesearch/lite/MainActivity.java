@@ -950,8 +950,7 @@ public class MainActivity extends Activity {
 
     private void updateGalleryStatusCounter() {
         if (galleryStatus != null) {
-            int total = 0;
-            for (LensJob job : lensJobs) total += job.resultCardCount;
+            int total = displayedProductKeys.size();
             galleryCardCount = total;
             galleryStatus.setText("إجمالي النتائج: " + total
                     + " — عمليات البحث: " + lensJobs.size());
