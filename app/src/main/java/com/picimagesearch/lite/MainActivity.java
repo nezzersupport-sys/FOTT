@@ -79,6 +79,7 @@ public class MainActivity extends Activity {
     private static final int MAX_RETAINED_LENS_WINDOWS = 8;
     private final ArrayList<LensJob> retainedLensWindows = new ArrayList<>();
     private LinearLayout lensWindowsPanel, lensWindowsGrid, currentLensWindowRow;
+    private TextView lensWindowsStatus;
     private int lensWindowCount = 0;
     private int batchImageIndex = 0;
     private int batchImagesPrepared = 0;
@@ -531,7 +532,8 @@ public class MainActivity extends Activity {
         card.addView(label, new LinearLayout.LayoutParams(-1, -2));
         web.setVisibility(View.VISIBLE);
         web.setAlpha(1f);
-        card.addView(web, new LinearLayout.LayoutParams(-1, dp(190)));
+        // Compact tiles let more independent Lens pages fit in the visible monitor.
+        card.addView(web, new LinearLayout.LayoutParams(-1, dp(125)));
         // Keep at most eight real result pages attached. When a ninth page arrives,
         // evict the oldest completed page (never an in-progress search).
         while (retainedLensWindows.size() >= MAX_RETAINED_LENS_WINDOWS) {
@@ -550,6 +552,23 @@ public class MainActivity extends Activity {
         job.windowCard = card;
         job.windowStatus = label;
         lensWindowCount++;
+        updateLensWindowStatus();
+    }
+
+    private void updateLensWindowStatus() {
+        if (lensWindowsStatus == null) return;
+        int created = 0, active = 0, queued = 0, finished = 0;
+        for (LensJob item : lensJobs) {
+            if (item.webView != null || item.windowCard != null) created++;
+            if (item.resultViewActive) active++;
+            if (item.resultQueued) queued++;
+            if (item.finished) finished++;
+        }
+        lensWindowsStatus.setText("الصور: " + lensJobs.size()
+                + " | نوافذ أُنشئت: " + created
+                + " | مفتوحة: " + active
+                + " | بالانتظار: " + queued
+                + " | مكتملة: " + finished);
     }
 
     private void openPendingLensResultPages() {
@@ -612,6 +631,7 @@ public class MainActivity extends Activity {
         // window is evicted only when a ninth result page needs a display slot.
         job.resultViewActive = false;
         job.finished = true;
+        updateLensWindowStatus();
         openPendingLensResultPages();
         if (error != null && galleryStatus != null)
             galleryStatus.setText("انتهى بحث " + (job.index + 1) + " مع تعذر جزئي: " + error);
@@ -726,6 +746,7 @@ public class MainActivity extends Activity {
                             job.resultQueued = true;
                             pendingLensResultPages.add(job);
                         }
+                        updateLensWindowStatus();
                         openPendingLensResultPages();
                     } else {
                         finishLensJob(job, "لم يُرجع Google رابط نتائج صالحًا");
@@ -882,6 +903,10 @@ public class MainActivity extends Activity {
         lensWindowsHeading.setTypeface(null, Typeface.BOLD);
         lensWindowsHeading.setTextColor(0xFF172033);
         lensWindowsPanel.addView(lensWindowsHeading, new LinearLayout.LayoutParams(-1, -2));
+        lensWindowsStatus = new TextView(this);
+        lensWindowsStatus.setTextSize(12);
+        lensWindowsStatus.setTextColor(0xFF596579);
+        lensWindowsPanel.addView(lensWindowsStatus, new LinearLayout.LayoutParams(-1, -2));
         ScrollView lensWindowsScroll = new ScrollView(this);
         lensWindowsGrid = new LinearLayout(this);
         lensWindowsGrid.setOrientation(LinearLayout.VERTICAL);
@@ -924,9 +949,11 @@ public class MainActivity extends Activity {
         if (mainView.getParent() instanceof android.view.ViewGroup) {
             ((android.view.ViewGroup) mainView.getParent()).removeView(mainView);
         }
-        resultsRoot.addView(mainView,new LinearLayout.LayoutParams(-1,0,0.55f));
-        resultsRoot.addView(lensWindowsPanel,new LinearLayout.LayoutParams(-1,0,1.45f));
-        resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,1.0f));
+        // Give the Lens monitor most of the screen: the previous 1.45 weight
+        // left a 190dp tile viewport that looked like only one row (two windows).
+        resultsRoot.addView(mainView,new LinearLayout.LayoutParams(-1,0,0.20f));
+        resultsRoot.addView(lensWindowsPanel,new LinearLayout.LayoutParams(-1,0,2.60f));
+        resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,0.45f));
         resultsRoot.addView(productPanel,new LinearLayout.LayoutParams(-1,0,1));
         setContentView(resultsRoot);
     }
