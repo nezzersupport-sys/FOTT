@@ -784,12 +784,9 @@ public class MainActivity extends Activity {
         if (session != null && !job.sessionReleased) {
             job.sessionReleased = true;
             session.releasedJobs++;
-            if (!session.deleted && session.releasedJobs >= session.expectedJobs) {
-                // Each browser keeps its own card queue, but WebView cookies use
-                // Android's stable shared CookieManager instead of experimental profiles.
-                session.cardWorker.shutdown();
-                session.deleted = true;
-            }
+            // Keep this browser's card worker alive until its own queued cards
+            // have all been built and delivered to the shared gallery.
+            maybeReleaseBrowserCardWorker(session);
         }
         job.browserSession = session;
         job.profileName = null;
@@ -1144,47 +1141,69 @@ public class MainActivity extends Activity {
         }
     }
 
-    // Use the proven shared image-download path from the working build.
-    // Lens windows remain independent; only product-card downloading is shared.
+    // Each browser builds its own product cards on its own serial worker.
+    // Completed cards are inserted into the one shared public gallery.
     private void queueLensProductCard(LensJob job, String productUrl, String lensImageUrl) {
         if (job == null || job.generation != batchGeneration
                 || productUrl == null || productUrl.isEmpty()
                 || lensImageUrl == null || lensImageUrl.isEmpty()) return;
+        BrowserSession session = job.browserSession;
+        if (session == null || session.deleted) return;
         final String key = productUrl + "|" + lensImageUrl;
-        // Reserve only while a download is in flight. A failed download remains retryable.
-        if (displayedProductKeys.contains(key) || !pendingProductKeys.add(key)) return;
-        final int generation = job.generation;
-        imageLoader.execute(() -> {
-            Bitmap bitmap = null;
-            for (int attempt = 0; attempt < 3 && bitmap == null; attempt++) {
-                if (attempt > 0) {
-                    try { Thread.sleep(700L * attempt); }
-                    catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                        break;
+        if (displayedProductKeys.contains(key) || pendingProductKeys.contains(key)) return;
+        synchronized (session) {
+            if (session.displayedKeys.contains(key) || !session.pendingKeys.add(key)) return;
+            session.pendingCardTasks++;
+            session.waitingCardTasks.addLast(() -> {
+                Bitmap bitmap = null;
+                for (int attempt = 0; attempt < 3 && bitmap == null; attempt++) {
+                    if (attempt > 0) {
+                        try { Thread.sleep(700L * attempt); }
+                        catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
                     }
+                    bitmap = downloadProductImage(lensImageUrl);
                 }
-                bitmap = downloadProductImage(lensImageUrl);
-            }
-            final Bitmap downloaded = bitmap;
-            runOnUiThread(() -> {
-                pendingProductKeys.remove(key);
-                // Never let a late result from an older batch enter the current gallery.
-                if (generation != batchGeneration || job.generation != generation) {
-                    if (downloaded != null && !downloaded.isRecycled()) downloaded.recycle();
-                    return;
-                }
-                if (downloaded == null) return;
-                if (displayedProductKeys.contains(key)) {
-                    downloaded.recycle();
-                    return;
-                }
-                addLensProductCard(downloaded, productUrl);
-                // Record the key only after adding the card.
-                displayedProductKeys.add(key);
-                updateGalleryStatusCounter();
+                final Bitmap downloaded = bitmap;
+                runOnUiThread(() -> {
+                    session.pendingKeys.remove(key);
+                    pendingProductKeys.remove(key);
+                    if (job.generation == batchGeneration
+                            && !session.displayedKeys.contains(key)
+                            && !displayedProductKeys.contains(key)
+                            && downloaded != null) {
+                        addLensProductCard(downloaded, productUrl);
+                        session.displayedKeys.add(key);
+                        displayedProductKeys.add(key);
+                        updateGalleryStatusCounter();
+                    } else if (downloaded != null && !downloaded.isRecycled()) {
+                        downloaded.recycle();
+                    }
+                    synchronized (session) {
+                        session.pendingCardTasks = Math.max(0, session.pendingCardTasks - 1);
+                        session.cardTaskRunning = false;
+                    }
+                    maybeReleaseBrowserCardWorker(session);
+                    scheduleCardWaveDrain(job.generation);
+                });
             });
-        });
+        }
+        pendingProductKeys.add(key);
+        dispatchBrowserCardTasks(session, job.generation);
+    }
+
+    private void maybeReleaseBrowserCardWorker(BrowserSession session) {
+        if (session == null || session.releasedJobs < session.expectedJobs) return;
+        synchronized (session) {
+            if (session.pendingCardTasks != 0 || session.cardTaskRunning
+                    || !session.waitingCardTasks.isEmpty()) return;
+            if (!session.deleted) {
+                session.deleted = true;
+                session.cardWorker.shutdown();
+            }
+        }
     }
 
     private String imageDedupKey(String imageUrl) {
