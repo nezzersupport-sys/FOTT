@@ -123,9 +123,27 @@ public class MainActivity extends Activity {
     }
 
     // A browser profile is shared by exactly two adjacent image jobs.
+    private final class BrowserProductCard {
+        final String localKey;
+        final String globalKey;
+        final String productUrl;
+        final String imageUrl;
+        final Bitmap bitmap;
+        BrowserProductCard(String localKey, String globalKey, String productUrl,
+                           String imageUrl, Bitmap bitmap) {
+            this.localKey = localKey;
+            this.globalKey = globalKey;
+            this.productUrl = productUrl;
+            this.imageUrl = imageUrl;
+            this.bitmap = bitmap;
+        }
+    }
+
     private final class BrowserSession {
         final String profileName;
         final int expectedJobs;
+        final ExecutorService cardWorker = Executors.newSingleThreadExecutor();
+        final ArrayList<BrowserProductCard> products = new ArrayList<>();
         CookieManager cookies;
         boolean initialized = false;
         int releasedJobs = 0;
@@ -283,9 +301,12 @@ public class MainActivity extends Activity {
     private void search(List<Uri> images) {
         if (images == null || images.isEmpty()) return;
 
-        // Invalidate and destroy every view belonging to the previous batch.
+        // Invalidate old work and stop each old browser collector independently.
         batchSearchActive = false;
         batchGeneration++;
+        for (BrowserSession oldSession : browserSessions) {
+            if (oldSession != null) oldSession.cardWorker.shutdownNow();
+        }
         for (LensJob oldJob : new ArrayList<>(lensJobs)) {
             releaseLensJobSession(oldJob);
             oldJob.finished = true;
@@ -676,6 +697,8 @@ public class MainActivity extends Activity {
             job.sessionReleased = true;
             session.releasedJobs++;
             if (!session.deleted && session.releasedJobs >= session.expectedJobs) {
+                // Drain this browser's own card queue; it does not block other browsers.
+                session.cardWorker.shutdown();
                 try { ProfileStore.getInstance().deleteProfile(session.profileName); }
                 catch (Exception ignored) { }
                 session.deleted = true;
@@ -1075,24 +1098,22 @@ public class MainActivity extends Activity {
         }
     }
 
+    // Each browser owns an independent card collector and image-download worker.
+    // Only aggregateBrowserProductCard writes into the single shared gallery.
     private void queueLensProductCard(LensJob job, String productUrl, String lensImageUrl) {
         if (job == null || job.browserSession == null || job.generation != batchGeneration
                 || productUrl == null || productUrl.isEmpty()
                 || lensImageUrl == null || lensImageUrl.isEmpty()) return;
         final BrowserSession owner = job.browserSession;
         final String localKey = productUrl + "|" + imageDedupKey(lensImageUrl);
-        final String globalKey = productUrl + "|" + lensImageUrl;
+        final String globalKey = localKey;
         if (owner.displayedKeys.contains(localKey) || !owner.pendingKeys.add(localKey)) return;
-        if (displayedProductKeys.contains(globalKey) || !pendingProductKeys.add(globalKey)) {
-            owner.pendingKeys.remove(localKey);
-            return;
-        }
         final int generation = job.generation;
-        imageLoader.execute(() -> {
+        owner.cardWorker.execute(() -> {
             Bitmap bitmap = null;
             for (int attempt = 0; attempt < 3 && bitmap == null; attempt++) {
                 if (attempt > 0) {
-                    try { Thread.sleep(700L * attempt); }
+                    try { Thread.sleep(350L * attempt); }
                     catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
                         break;
@@ -1103,56 +1124,37 @@ public class MainActivity extends Activity {
             final Bitmap downloaded = bitmap;
             runOnUiThread(() -> {
                 owner.pendingKeys.remove(localKey);
-                pendingProductKeys.remove(globalKey);
                 if (generation != batchGeneration || job.generation != generation) {
                     if (downloaded != null && !downloaded.isRecycled()) downloaded.recycle();
                     return;
                 }
-                if (downloaded == null) return;
-                if (owner.displayedKeys.contains(localKey)) {
-                    downloaded.recycle();
+                if (downloaded == null || owner.displayedKeys.contains(localKey)) {
+                    if (downloaded != null && !downloaded.isRecycled()) downloaded.recycle();
                     return;
                 }
-                addBrowserProductCard(owner, downloaded, productUrl);
+
+                // Browser-local card creation happens before the shared aggregation step.
+                BrowserProductCard product = new BrowserProductCard(
+                        localKey, globalKey, productUrl, lensImageUrl, downloaded);
+                owner.products.add(product);
                 owner.displayedKeys.add(localKey);
                 owner.resultCardCount++;
                 if (owner.resultStatus != null) {
                     owner.resultStatus.setText(owner.profileName + ": "
                             + owner.resultCardCount + " منتجاً — جمع مستقل");
                 }
-                if (!displayedProductKeys.contains(globalKey)) {
-                    addLensProductCard(downloaded, productUrl);
-                    displayedProductKeys.add(globalKey);
-                }
+                aggregateBrowserProductCard(product);
                 updateGalleryStatusCounter();
             });
         });
     }
 
-    private void addBrowserProductCard(BrowserSession owner, Bitmap bitmap, String url) {
-        if (owner == null || bitmap == null || owner.resultGrid == null) return;
-        if (owner.resultCardCount % 2 == 0) {
-            owner.currentRow = new LinearLayout(this);
-            owner.currentRow.setOrientation(LinearLayout.HORIZONTAL);
-            owner.resultGrid.addView(owner.currentRow,
-                    new LinearLayout.LayoutParams(-1, -2));
-        }
-        FrameLayout card = new FrameLayout(this);
-        android.graphics.drawable.GradientDrawable outline =
-                new android.graphics.drawable.GradientDrawable();
-        outline.setColor(0xFFFFFFFF);
-        outline.setCornerRadius(dp(9));
-        outline.setStroke(dp(1), 0xFFD5DAE3);
-        card.setBackground(outline);
-        card.setClipToOutline(true);
-        ImageView image = new ImageView(this);
-        image.setImageBitmap(bitmap);
-        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        card.addView(image, new FrameLayout.LayoutParams(-1, dp(112)));
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(116), 1f);
-        params.setMargins(dp(3), dp(3), dp(3), dp(3));
-        owner.currentRow.addView(card, params);
-        card.setOnClickListener(v -> openProductFromCard(url));
+    // The only shared stage: deduplicate completed browser cards and append them
+    // to the one visible product gallery. Browser collectors never wait on each other.
+    private void aggregateBrowserProductCard(BrowserProductCard product) {
+        if (product == null || product.bitmap == null || product.bitmap.isRecycled()) return;
+        if (!displayedProductKeys.add(product.globalKey)) return;
+        addLensProductCard(product.bitmap, product.productUrl);
     }
 
     private String imageDedupKey(String imageUrl) {
