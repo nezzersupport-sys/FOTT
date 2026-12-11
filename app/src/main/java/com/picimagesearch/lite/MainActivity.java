@@ -258,13 +258,7 @@ public class MainActivity extends Activity {
         batchSearchActive = false;
         batchGeneration++;
         for (LensJob oldJob : new ArrayList<>(lensJobs)) {
-            if (oldJob.webView != null) {
-                oldJob.webView.stopLoading();
-                if (oldJob.webView.getParent() instanceof android.view.ViewGroup)
-                    ((android.view.ViewGroup) oldJob.webView.getParent()).removeView(oldJob.webView);
-                oldJob.webView.destroy();
-                oldJob.webView = null;
-            }
+            releaseLensJobSession(oldJob);
             oldJob.finished = true;
         }
         lensJobs.clear();
@@ -428,13 +422,7 @@ public class MainActivity extends Activity {
             batchWarmupView = null;
         }
         for (LensJob job : new ArrayList<>(lensJobs)) {
-            if (job.webView != null) {
-                job.webView.stopLoading();
-                if (job.webView.getParent() instanceof android.view.ViewGroup)
-                    ((android.view.ViewGroup) job.webView.getParent()).removeView(job.webView);
-                job.webView.destroy();
-                job.webView = null;
-            }
+            releaseLensJobSession(job);
             job.finished = true;
         }
         progress.setVisibility(View.GONE);
@@ -528,6 +516,25 @@ public class MainActivity extends Activity {
                 && job.generation == batchGeneration && lensJobs.contains(job);
     }
 
+    private void releaseLensJobSession(LensJob job) {
+        if (job == null) return;
+        if (job.webView != null) {
+            WebView view = job.webView;
+            view.stopLoading();
+            if (view.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) view.getParent()).removeView(view);
+            view.destroy();
+            job.webView = null;
+        }
+        job.resultViewActive = false;
+        job.profileCookies = null;
+        if (job.profileName != null) {
+            try { ProfileStore.getInstance().deleteProfile(job.profileName); }
+            catch (Exception ignored) { }
+            job.profileName = null;
+        }
+    }
+
     private void finishLensJob(LensJob job, String error) {
         if (job == null || job.finished) return;
         // Stop this Lens page after its collection window; already-added gallery
@@ -536,21 +543,7 @@ public class MainActivity extends Activity {
             pendingLensResultPages.remove(job);
             job.resultQueued = false;
         }
-        if (job.webView != null) {
-            WebView finishedView = job.webView;
-            finishedView.stopLoading();
-            if (finishedView.getParent() instanceof android.view.ViewGroup)
-                ((android.view.ViewGroup) finishedView.getParent()).removeView(finishedView);
-            finishedView.destroy();
-            job.webView = null;
-        }
-        job.resultViewActive = false;
-        if (job.profileName != null) {
-            try { ProfileStore.getInstance().deleteProfile(job.profileName); }
-            catch (Exception ignored) { }
-            job.profileName = null;
-        }
-        job.profileCookies = null;
+        releaseLensJobSession(job);
         job.finished = true;
         openPendingLensResultPages();
         if (error != null && galleryStatus != null)
@@ -817,13 +810,7 @@ public class MainActivity extends Activity {
             batchSearchActive = false;
             batchImages.clear();
             for (LensJob job : new ArrayList<>(lensJobs)) {
-                if (job.webView != null) {
-                    job.webView.stopLoading();
-                    if (job.webView.getParent() instanceof android.view.ViewGroup)
-                        ((android.view.ViewGroup) job.webView.getParent()).removeView(job.webView);
-                    job.webView.destroy();
-                    job.webView = null;
-                }
+                releaseLensJobSession(job);
                 job.finished = true;
             }
             lensJobs.clear();
