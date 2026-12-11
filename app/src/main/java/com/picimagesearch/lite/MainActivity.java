@@ -948,8 +948,8 @@ public class MainActivity extends Activity {
             int total = 0;
             for (LensJob job : lensJobs) total += job.resultCardCount;
             galleryCardCount = total;
-            galleryStatus.setText("إجمالي النتائج: " + total
-                    + " — عمليات البحث: " + lensJobs.size());
+            galleryStatus.setText("المعرض الموحد: " + displayedProductKeys.size()
+                    + " منتجاً فريداً — عمليات البحث: " + lensJobs.size());
         }
     }
 
@@ -960,6 +960,8 @@ public class MainActivity extends Activity {
         private int dp(int value) {
         return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
     }
+
+    private final BrowserSession[] browserSessions = new BrowserSession[BROWSER_COUNT];
 
     private void createProductGallery(int total) {
         galleryCardCount = 0;
@@ -989,6 +991,47 @@ public class MainActivity extends Activity {
         galleryGrid.setOrientation(LinearLayout.VERTICAL);
         scroll.addView(galleryGrid,new ScrollView.LayoutParams(-1,-2));
         galleryPanel.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+
+        // Six independent result workspaces, one for each isolated browser profile.
+        TextView browserResultsHeading = new TextView(this);
+        browserResultsHeading.setText("نتائج المتصفحات المستقلة — كل متصفح يجمع بطاقاته");
+        browserResultsHeading.setTextSize(17);
+        browserResultsHeading.setTypeface(null, Typeface.BOLD);
+        browserResultsHeading.setTextColor(0xFF172033);
+        galleryPanel.addView(browserResultsHeading, new LinearLayout.LayoutParams(-1, -2));
+        ScrollView browserResultsScroll = new ScrollView(this);
+        LinearLayout browserResultsList = new LinearLayout(this);
+        browserResultsList.setOrientation(LinearLayout.VERTICAL);
+        browserResultsScroll.addView(browserResultsList, new ScrollView.LayoutParams(-1, -2));
+        for (int browserIndex = 0; browserIndex < BROWSER_COUNT; browserIndex++) {
+            BrowserSession session = browserSessions[browserIndex];
+            if (session == null) continue;
+            LinearLayout section = new LinearLayout(this);
+            section.setOrientation(LinearLayout.VERTICAL);
+            section.setPadding(dp(6), dp(7), dp(6), dp(7));
+            android.graphics.drawable.GradientDrawable sectionBg = new android.graphics.drawable.GradientDrawable();
+            sectionBg.setColor(0xFFFFFFFF);
+            sectionBg.setCornerRadius(dp(10));
+            sectionBg.setStroke(dp(1), 0xFFD5DAE3);
+            section.setBackground(sectionBg);
+            TextView title = new TextView(this);
+            title.setText("المتصفح المستقل " + (browserIndex + 1));
+            title.setTextSize(15);
+            title.setTypeface(null, Typeface.BOLD);
+            title.setTextColor(0xFF172033);
+            section.addView(title, new LinearLayout.LayoutParams(-1, -2));
+            session.resultStatus = new TextView(this);
+            session.resultStatus.setText("في انتظار بدء جمع المنتجات...");
+            session.resultStatus.setTextSize(12);
+            session.resultStatus.setTextColor(0xFF596579);
+            section.addView(session.resultStatus, new LinearLayout.LayoutParams(-1, -2));
+            session.resultGrid = new LinearLayout(this);
+            session.resultGrid.setOrientation(LinearLayout.VERTICAL);
+            section.addView(session.resultGrid, new LinearLayout.LayoutParams(-1, -2));
+            session.resultSection = section;
+            browserResultsList.addView(section, new LinearLayout.LayoutParams(-1, -2));
+        }
+        galleryPanel.addView(browserResultsScroll, new LinearLayout.LayoutParams(-1, dp(250)));
 
         // Visible monitor for the real, independent Google Lens WebViews.
         lensWindowsPanel = new LinearLayout(this);
