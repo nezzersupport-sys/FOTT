@@ -215,9 +215,8 @@ public class MainActivity extends Activity {
     private int batchWarmupStartIndex = -1;
     private int batchWarmupEndIndex = -1;
     private WebView batchWarmupView;
-    private int activeBatchPendingUploads = 0;
+    private int activeBatchPendingSearches = 0;
     private int pendingNextBatchIndex = -1;
-    private long pendingNextBatchAt = 0L;
     private int pendingNextBatchGeneration = -1;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private int lensPollCount = 0;
@@ -385,25 +384,22 @@ public class MainActivity extends Activity {
         if (batchWarmupView == warmup) batchWarmupView = null;
 
         status.setText("جارٍ تشغيل دفعة البحث...");
-        activeBatchPendingUploads = 0;
+        activeBatchPendingSearches = 0;
         for (int i = startIndex; i < endIndex; i++) {
             LensJob job = lensJobs.get(i);
             if (!isCurrentJob(job) || job.uploadImageBytes == null) continue;
             createHiddenLensSession(job);
             job.uploadStarted = true;
-            activeBatchPendingUploads++;
+            activeBatchPendingSearches++;
             startLensUpload(job);
         }
 
-        // The next batch gets a fresh cookie jar only after this batch's HTTP
-        // uploads have returned, and no sooner than 5 seconds after its start.
+        // Start the next batch as soon as all current Lens search requests return.
+        // The previous batch continues collecting cards in its own WebViews.
         int nextStart = endIndex;
         if (nextStart < lensJobs.size()) {
             pendingNextBatchIndex = nextStart;
-            pendingNextBatchAt = batchStartedAt + 5000L;
             pendingNextBatchGeneration = generation;
-            uiHandler.postDelayed(this::tryStartNextLensBatch,
-                    Math.max(0L, pendingNextBatchAt - System.currentTimeMillis()));
             tryStartNextLensBatch();
         } else {
             boolean allFinished = true;
@@ -412,27 +408,21 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void markLensUploadResponseFinished(LensJob job) {
+    private void markLensSearchRequestFinished(LensJob job) {
         if (job == null || job.uploadResponseReceived) return;
         job.uploadResponseReceived = true;
-        if (job.generation == batchGeneration && activeBatchPendingUploads > 0)
-            activeBatchPendingUploads--;
+        if (job.generation == batchGeneration && activeBatchPendingSearches > 0)
+            activeBatchPendingSearches--;
         tryStartNextLensBatch();
     }
 
     private void tryStartNextLensBatch() {
         if (pendingNextBatchIndex < 0 || !batchSearchActive
                 || pendingNextBatchGeneration != batchGeneration
-                || activeBatchPendingUploads > 0) return;
-        long remaining = pendingNextBatchAt - System.currentTimeMillis();
-        if (remaining > 0) {
-            uiHandler.postDelayed(this::tryStartNextLensBatch, remaining);
-            return;
-        }
+                || activeBatchPendingSearches > 0) return;
         int next = pendingNextBatchIndex;
         int generation = pendingNextBatchGeneration;
         pendingNextBatchIndex = -1;
-        pendingNextBatchAt = 0L;
         pendingNextBatchGeneration = -1;
         startLensBatch(generation, next);
     }
@@ -576,7 +566,7 @@ public class MainActivity extends Activity {
             try {
                 SearchResult result = googleLensSearch(job.uploadImageBytes);
                 runOnUiThread(() -> {
-                    markLensUploadResponseFinished(job);
+                    markLensSearchRequestFinished(job);
                     if (!isCurrentJob(job)) return;
                     collectedLensLinks.addAll(result.aliexpressUrls);
                     job.resultsLoaded = true;
@@ -599,7 +589,7 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 String error = safeMessage(e);
                 runOnUiThread(() -> {
-                    markLensUploadResponseFinished(job);
+                    markLensSearchRequestFinished(job);
                     finishLensJob(job, error);
                 });
             }
