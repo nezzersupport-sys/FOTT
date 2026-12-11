@@ -70,10 +70,11 @@ public class MainActivity extends Activity {
     private final Set<String> pendingProductKeys = new LinkedHashSet<>();
     private final ArrayList<Uri> batchImages = new ArrayList<>();
     private final ArrayList<LensJob> lensJobs = new ArrayList<>();
-    // Keep only two Google result WebViews alive at once; queued result URLs
-    // are opened as earlier searches finish, avoiding renderer/memory exhaustion.
-    private static final int MAX_ACTIVE_LENS_RESULT_VIEWS = 2;
+    // Show up to eight independent Google Lens result pages simultaneously.
+    private static final int MAX_ACTIVE_LENS_RESULT_VIEWS = 8;
     private final ArrayList<LensJob> pendingLensResultPages = new ArrayList<>();
+    private LinearLayout lensWindowsPanel, lensWindowsGrid, currentLensWindowRow;
+    private int lensWindowCount = 0;
     private int batchImageIndex = 0;
     private int batchImagesPrepared = 0;
     private int batchGeneration = 0;
@@ -102,6 +103,8 @@ public class MainActivity extends Activity {
         String resultPageUrl;
         byte[] uploadImageBytes;
         LinearLayout resultSection;
+        LinearLayout windowCard;
+        TextView windowStatus;
         LinearLayout resultGrid;
         LinearLayout currentRow;
         int resultCardCount = 0;
@@ -482,9 +485,7 @@ public class MainActivity extends Activity {
                     finishLensJob(job, "صفحة نتائج Lens أعادت HTTP " + response.getStatusCode());
             }
         });
-        web.setVisibility(View.INVISIBLE);
-        web.setAlpha(0f);
-        resultsRoot.addView(web, new LinearLayout.LayoutParams(1, 1));
+        attachVisibleLensWindow(job, web);
         job.resultViewActive = true;
         // Open the result URL returned for this image directly. Its upload has
         // already been acknowledged and its cookies stored before this point.
@@ -494,6 +495,40 @@ public class MainActivity extends Activity {
             if (isCurrentJob(job) && !job.pollingStarted)
                 finishLensJob(job, "انتهت مهلة فتح نتائج Lens");
         }, 60000);
+    }
+
+    private void attachVisibleLensWindow(LensJob job, WebView web) {
+        if (lensWindowsGrid == null || job == null || web == null) return;
+        if (currentLensWindowRow == null || (lensWindowCount % 2) == 0) {
+            currentLensWindowRow = new LinearLayout(this);
+            currentLensWindowRow.setOrientation(LinearLayout.HORIZONTAL);
+            lensWindowsGrid.addView(currentLensWindowRow,
+                    new LinearLayout.LayoutParams(-1, -2));
+        }
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(4), dp(4), dp(4), dp(4));
+        android.graphics.drawable.GradientDrawable bg =
+                new android.graphics.drawable.GradientDrawable();
+        bg.setColor(0xFFFFFFFF);
+        bg.setCornerRadius(dp(8));
+        bg.setStroke(dp(1), 0xFFD5DAE3);
+        card.setBackground(bg);
+        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(0, -2, 1f);
+        cardParams.setMargins(dp(2), dp(3), dp(2), dp(3));
+        TextView label = new TextView(this);
+        label.setText("Lens " + (job.index + 1) + " — تحميل النتائج");
+        label.setTextSize(12);
+        label.setTypeface(null, Typeface.BOLD);
+        label.setTextColor(0xFF263247);
+        card.addView(label, new LinearLayout.LayoutParams(-1, -2));
+        web.setVisibility(View.VISIBLE);
+        web.setAlpha(1f);
+        card.addView(web, new LinearLayout.LayoutParams(-1, dp(190)));
+        currentLensWindowRow.addView(card, cardParams);
+        job.windowCard = card;
+        job.windowStatus = label;
+        lensWindowCount++;
     }
 
     private void openPendingLensResultPages() {
@@ -543,6 +578,8 @@ public class MainActivity extends Activity {
             pendingLensResultPages.remove(job);
             job.resultQueued = false;
         }
+        if (job.windowStatus != null)
+            job.windowStatus.setText("Lens " + (job.index + 1) + " — انتهى جمع النتائج");
         releaseLensJobSession(job);
         job.finished = true;
         openPendingLensResultPages();
@@ -804,6 +841,24 @@ public class MainActivity extends Activity {
         galleryGrid.setOrientation(LinearLayout.VERTICAL);
         scroll.addView(galleryGrid,new ScrollView.LayoutParams(-1,-2));
         galleryPanel.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+
+        // Visible monitor for the real, independent Google Lens WebViews.
+        lensWindowsPanel = new LinearLayout(this);
+        lensWindowsPanel.setOrientation(LinearLayout.VERTICAL);
+        lensWindowsPanel.setPadding(dp(5), dp(4), dp(5), dp(4));
+        TextView lensWindowsHeading = new TextView(this);
+        lensWindowsHeading.setText("نوافذ Google Lens — حتى 8 عمليات بالتوازي");
+        lensWindowsHeading.setTextSize(15);
+        lensWindowsHeading.setTypeface(null, Typeface.BOLD);
+        lensWindowsHeading.setTextColor(0xFF172033);
+        lensWindowsPanel.addView(lensWindowsHeading, new LinearLayout.LayoutParams(-1, -2));
+        ScrollView lensWindowsScroll = new ScrollView(this);
+        lensWindowsGrid = new LinearLayout(this);
+        lensWindowsGrid.setOrientation(LinearLayout.VERTICAL);
+        lensWindowsScroll.addView(lensWindowsGrid, new ScrollView.LayoutParams(-1, -2));
+        lensWindowsPanel.addView(lensWindowsScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        currentLensWindowRow = null;
+        lensWindowCount = 0;
         Button newSearch=new Button(this);
         newSearch.setText("البحث عن صورة أخرى");
         newSearch.setOnClickListener(v->{
@@ -839,8 +894,9 @@ public class MainActivity extends Activity {
         if (mainView.getParent() instanceof android.view.ViewGroup) {
             ((android.view.ViewGroup) mainView.getParent()).removeView(mainView);
         }
-        resultsRoot.addView(mainView,new LinearLayout.LayoutParams(-1,0,1));
-        resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,1));
+        resultsRoot.addView(mainView,new LinearLayout.LayoutParams(-1,0,0.55f));
+        resultsRoot.addView(lensWindowsPanel,new LinearLayout.LayoutParams(-1,0,1.45f));
+        resultsRoot.addView(galleryPanel,new LinearLayout.LayoutParams(-1,0,1.0f));
         resultsRoot.addView(productPanel,new LinearLayout.LayoutParams(-1,0,1));
         setContentView(resultsRoot);
     }
