@@ -75,6 +75,8 @@ public class MainActivity extends Activity {
     private static final int IMAGES_PER_BROWSER = 2;
     private static final int MAX_ACTIVE_LENS_RESULT_VIEWS = 12;
     private final int[] browserNextSequence = new int[BROWSER_COUNT];
+    private int activeBrowserPair = 0;
+    private int activePairPendingSearches = 0;
     private final ArrayList<LensJob> pendingLensResultPages = new ArrayList<>();
     // Keep the twelve most recent result WebViews visible.
     private static final int MAX_RETAINED_LENS_WINDOWS = 12;
@@ -332,6 +334,8 @@ public class MainActivity extends Activity {
         batchImagesPrepared = 0;
         synchronized (cardWaveLock) { activeCardWave = 0; }
         for (int i = 0; i < BROWSER_COUNT; i++) browserNextSequence[i] = 0;
+        activeBrowserPair = 0;
+        activePairPendingSearches = 0;
         batchSearchActive = true;
         batchWarmupStarted = false;
         batchWarmupComplete = false;
@@ -453,29 +457,50 @@ public class MainActivity extends Activity {
         startNextLensUpload(generation);
     }
 
-    // Start one upload in each of the six browser profiles. Each browser then
-    // processes its second image before moving to its next pair in a later wave.
+    // Only two browser profiles search at once: pairs 1-2, 3-4, then 5-6.
+    // Each profile handles its two assigned images sequentially. Once both searches
+    // in the active pair have returned, the next pair starts immediately.
     private void startNextLensUpload(int generation) {
         if (!batchSearchActive || generation != batchGeneration || !batchWarmupComplete) return;
-        for (int browser = 0; browser < BROWSER_COUNT; browser++)
-            startNextLensUploadForBrowser(browser, generation);
-        maybeFinishBatchSearch();
+        startActiveBrowserPair(generation);
+    }
+
+    private void startActiveBrowserPair(int generation) {
+        if (!batchSearchActive || generation != batchGeneration) return;
+        int pairSlot = activeBrowserPair % (BROWSER_COUNT / 2);
+        int firstBrowser = pairSlot * 2;
+        activePairPendingSearches = 0;
+        startNextLensUploadForBrowser(firstBrowser, generation);
+        startNextLensUploadForBrowser(firstBrowser + 1, generation);
+        if (activePairPendingSearches == 0) {
+            activeBrowserPair++;
+            int group = activeBrowserPair / (BROWSER_COUNT / 2);
+            int nextFirst = (activeBrowserPair % (BROWSER_COUNT / 2)) * 2;
+            int nextIndexA = group * BROWSER_COUNT * IMAGES_PER_BROWSER + nextFirst * IMAGES_PER_BROWSER;
+            int nextIndexB = nextIndexA + IMAGES_PER_BROWSER;
+            if (nextIndexA < lensJobs.size() || nextIndexB < lensJobs.size())
+                startActiveBrowserPair(generation);
+            else
+                maybeFinishBatchSearch();
+        }
     }
 
     private void startNextLensUploadForBrowser(int browser, int generation) {
         if (!batchSearchActive || generation != batchGeneration || !batchWarmupComplete
-                || browser < 0 || browser >= BROWSER_COUNT) return;
+                || browser < 0 || browser >= BROWSER_COUNT
+                || browser / 2 != (activeBrowserPair % (BROWSER_COUNT / 2))) return;
         while (true) {
-            int sequence = browserNextSequence[browser]++;
-            int index = (sequence / IMAGES_PER_BROWSER) * BROWSER_COUNT * IMAGES_PER_BROWSER
+            int sequence = browserNextSequence[browser];
+            int group = activeBrowserPair / (BROWSER_COUNT / 2);
+            if (sequence / IMAGES_PER_BROWSER != group) return;
+            int index = group * BROWSER_COUNT * IMAGES_PER_BROWSER
                     + browser * IMAGES_PER_BROWSER + (sequence % IMAGES_PER_BROWSER);
-            if (index >= lensJobs.size()) {
-                maybeFinishBatchSearch();
-                return;
-            }
+            if (index >= lensJobs.size()) return;
+            browserNextSequence[browser]++;
             LensJob job = lensJobs.get(index);
             if (job.finished || job.uploadImageBytes == null) continue;
             job.uploadStarted = true;
+            activePairPendingSearches++;
             prepareLensJobSession(job, () -> startLensUpload(job));
             return;
         }
@@ -485,16 +510,33 @@ public class MainActivity extends Activity {
         if (job == null || job.uploadResponseReceived) return;
         job.uploadResponseReceived = true;
         int browser = (job.index / IMAGES_PER_BROWSER) % BROWSER_COUNT;
-        // Only this browser advances; its two images never overlap each other.
         startNextLensUploadForBrowser(browser, job.generation);
+        if (job.generation == batchGeneration && activePairPendingSearches > 0)
+            activePairPendingSearches--;
+        if (job.generation == batchGeneration && activePairPendingSearches == 0) {
+            activeBrowserPair++;
+            startActiveBrowserPair(job.generation);
+        }
     }
 
     private boolean allBrowserJobsDispatched() {
         for (int browser = 0; browser < BROWSER_COUNT; browser++) {
             int sequence = browserNextSequence[browser];
-            int nextIndex = (sequence / IMAGES_PER_BROWSER) * BROWSER_COUNT * IMAGES_PER_BROWSER
+            int group = sequence / IMAGES_PER_BROWSER;
+            int nextIndex = group * BROWSER_COUNT * IMAGES_PER_BROWSER
                     + browser * IMAGES_PER_BROWSER + (sequence % IMAGES_PER_BROWSER);
             if (nextIndex < lensJobs.size()) return false;
+        }
+        return true;
+    }
+
+    private boolean allBrowserCardTasksDrained() {
+        for (BrowserSession session : browserSessions) {
+            if (session == null) continue;
+            synchronized (session) {
+                if (session.pendingCardTasks != 0 || session.cardTaskRunning
+                        || !session.waitingCardTasks.isEmpty()) return false;
+            }
         }
         return true;
     }
@@ -502,27 +544,17 @@ public class MainActivity extends Activity {
     private void maybeFinishBatchSearch() {
         if (!batchSearchActive || !allBrowserJobsDispatched()) return;
         for (LensJob job : lensJobs) if (!job.finished) return;
-        if (activeCardWave < getCardWaveCount()) return;
+        if (!allBrowserCardTasksDrained()) return;
         finishBatchSearch();
     }
 
-    private int getCardWaveCount() {
-        int lastBrowser = -1;
-        for (int i = 0; i < BROWSER_COUNT; i++)
-            if (browserSessions[i] != null) lastBrowser = i;
-        return lastBrowser < 0 ? 0 : (lastBrowser / 2) + 1;
-    }
-
-    // Queue card work without blocking a browser's single worker while its
-    // wave is waiting. This lets the previous pair drain completely.
+    // Card extraction is independent of the search-pair scheduler. Cards from
+    // earlier browsers keep downloading while later browser pairs are searching.
     private void dispatchBrowserCardTasks(BrowserSession session, int generation) {
         if (session == null || !batchSearchActive || generation != batchGeneration) return;
         Runnable next;
         synchronized (session) {
             if (session.cardTaskRunning || session.waitingCardTasks.isEmpty()) return;
-            final int wave;
-            synchronized (cardWaveLock) { wave = activeCardWave; }
-            if ((session.browserIndex / 2) > wave) return;
             next = session.waitingCardTasks.pollFirst();
             if (next == null) return;
             session.cardTaskRunning = true;
@@ -540,55 +572,14 @@ public class MainActivity extends Activity {
 
     private void scheduleCardWaveDrain(int generation) {
         if (!batchSearchActive || generation != batchGeneration) return;
-        final int wave;
-        synchronized (cardWaveLock) { wave = activeCardWave; }
-        if (wave >= getCardWaveCount()) return;
-
-        for (int browser = wave * 2; browser < Math.min(BROWSER_COUNT, wave * 2 + 2); browser++) {
-            BrowserSession session = browserSessions[browser];
-            if (session == null || session.cardWaveDrained) continue;
-            boolean browserJobsFinished = true;
-            for (LensJob item : lensJobs) {
-                if (((item.index / IMAGES_PER_BROWSER) % BROWSER_COUNT) == browser
-                        && !item.finished) {
-                    browserJobsFinished = false;
-                    break;
-                }
-            }
-            if (!browserJobsFinished) continue;
-            synchronized (session) {
-                if (session.pendingCardTasks != 0 || session.cardTaskRunning
-                        || !session.waitingCardTasks.isEmpty()) continue;
-                session.cardWaveDrained = true;
-            }
-        }
-        advanceCardWaveIfReady(generation);
+        for (BrowserSession session : browserSessions)
+            dispatchBrowserCardTasks(session, generation);
+        maybeFinishBatchSearch();
     }
 
     private void advanceCardWaveIfReady(int generation) {
-        if (!batchSearchActive || generation != batchGeneration) return;
-        final int wave;
-        synchronized (cardWaveLock) { wave = activeCardWave; }
-        if (wave >= getCardWaveCount()) {
-            maybeFinishBatchSearch();
-            return;
-        }
-        for (int browser = wave * 2; browser < Math.min(BROWSER_COUNT, wave * 2 + 2); browser++) {
-            BrowserSession session = browserSessions[browser];
-            if (session != null && !session.cardWaveDrained) return;
-        }
-        synchronized (cardWaveLock) {
-            if (activeCardWave == wave) {
-                activeCardWave++;
-                cardWaveLock.notifyAll();
-            }
-        }
-        for (int browser = (wave + 1) * 2;
-                browser < Math.min(BROWSER_COUNT, (wave + 1) * 2 + 2); browser++) {
-            dispatchBrowserCardTasks(browserSessions[browser], generation);
-        }
+        // Kept for existing callbacks. Search scheduling never waits for card collection.
         scheduleCardWaveDrain(generation);
-        maybeFinishBatchSearch();
     }
 
     private void failBatchLensWarmup(int generation, String message) {
@@ -868,7 +859,7 @@ public class MainActivity extends Activity {
     private void prepareLensJobSession(LensJob job, Runnable ready) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             finishLensJob(job, "إصدار Android System WebView لا يدعم الجلسات المستقلة");
-            startNextLensUploadForBrowser((job.index / IMAGES_PER_BROWSER) % BROWSER_COUNT, job.generation);
+            markLensUploadResponseFinished(job);
             return;
         }
         try {
@@ -877,7 +868,7 @@ public class MainActivity extends Activity {
             boolean initializeProfile = (job.index % IMAGES_PER_BROWSER) == 0;
             if (session == null || session.deleted) {
                 finishLensJob(job, "جلسة المتصفح المستقل غير متاحة");
-                startNextLensUploadForBrowser(browserIndex, job.generation);
+                markLensUploadResponseFinished(job);
                 return;
             }
             job.browserSession = session;
