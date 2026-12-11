@@ -493,7 +493,10 @@ public class MainActivity extends Activity {
                     finishLensJob(job, "صفحة نتائج Lens أعادت HTTP " + response.getStatusCode());
             }
         });
-        attachVisibleLensWindow(job, web);
+        // The per-image window is created as soon as its isolated profile exists,
+        // not after Google's upload response. This makes every selected image visible
+        // in the monitor while uploads continue sequentially.
+        if (job.windowCard == null) attachVisibleLensWindow(job, web);
         job.resultViewActive = true;
         // Open the result URL returned for this image directly. Its upload has
         // already been acknowledged and its cookies stored before this point.
@@ -690,6 +693,11 @@ public class MainActivity extends Activity {
             job.profileName = profileName;
             job.profileCookies = WebViewCompat.getProfile(web).getCookieManager();
             job.profileCookies.setAcceptCookie(true);
+            // Reserve and display this image's independent Lens window immediately.
+            // The actual results URL will be loaded into this same WebView after upload.
+            attachVisibleLensWindow(job, web);
+            if (job.windowStatus != null)
+                job.windowStatus.setText("Lens " + (job.index + 1) + " — تجهيز الصورة");
             WebViewCompat.getProfile(web).getWebStorage().deleteAllData();
             job.profileCookies.removeAllCookies(removed -> {
                 if (!isCurrentJob(job)) return;
