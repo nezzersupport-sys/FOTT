@@ -1,14 +1,38 @@
-plugins { id 'com.android.application' }
+plugins {
+    id 'com.android.application'
+    id 'com.chaquo.python'
+}
 
 android {
     namespace 'com.picimagesearch.lite'
-    compileSdk 35
-
+    compileSdk 36
     defaultConfig {
         applicationId 'com.picimagesearch.lite'
-        minSdk 23
+        minSdk 24
         targetSdk 35
         versionCode 1
         versionName '0.1.0'
+        ndk { abiFilters 'arm64-v8a' }
     }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = '3.11'
+        pip { install 'requests==2.32.5'; install 'yt-dlp' }
+    }
+    sourceSets {
+        main {
+            srcDir '../'
+            include 'gallery_dl/**'
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core:1.15.0'
 }
