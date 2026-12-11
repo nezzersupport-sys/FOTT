@@ -75,6 +75,9 @@ public class MainActivity extends Activity {
     // Every LensJob is retained in lensJobs and drained by startNextLensUpload().
     private static final int MAX_ACTIVE_LENS_RESULT_VIEWS = 8;
     private final ArrayList<LensJob> pendingLensResultPages = new ArrayList<>();
+    // Keep the eight most recent result WebViews visible; completed jobs free a concurrency slot.
+    private static final int MAX_RETAINED_LENS_WINDOWS = 8;
+    private final ArrayList<LensJob> retainedLensWindows = new ArrayList<>();
     private LinearLayout lensWindowsPanel, lensWindowsGrid, currentLensWindowRow;
     private int lensWindowCount = 0;
     private int batchImageIndex = 0;
@@ -529,7 +532,21 @@ public class MainActivity extends Activity {
         web.setVisibility(View.VISIBLE);
         web.setAlpha(1f);
         card.addView(web, new LinearLayout.LayoutParams(-1, dp(190)));
+        // Keep at most eight real result pages attached. When a ninth page arrives,
+        // evict the oldest completed page (never an in-progress search).
+        while (retainedLensWindows.size() >= MAX_RETAINED_LENS_WINDOWS) {
+            LensJob evict = null;
+            for (LensJob candidate : retainedLensWindows) {
+                if (candidate.finished) { evict = candidate; break; }
+            }
+            if (evict == null) break;
+            retainedLensWindows.remove(evict);
+            if (evict.windowCard != null && evict.windowCard.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) evict.windowCard.getParent()).removeView(evict.windowCard);
+            destroyLensJobWebViewOnly(evict);
+        }
         currentLensWindowRow.addView(card, cardParams);
+        retainedLensWindows.add(job);
         job.windowCard = card;
         job.windowStatus = label;
         lensWindowCount++;
@@ -546,7 +563,7 @@ public class MainActivity extends Activity {
             if (!isCurrentJob(next) || next.finished || next.resultPageUrl == null
                     || next.resultPageUrl.isEmpty()) continue;
             createHiddenLensSession(next);
-            active++;
+            if (next.resultViewActive) active++;
         }
     }
 
@@ -555,7 +572,7 @@ public class MainActivity extends Activity {
                 && job.generation == batchGeneration && lensJobs.contains(job);
     }
 
-    private void releaseLensJobSession(LensJob job) {
+    private void destroyLensJobWebViewOnly(LensJob job) {
         if (job == null) return;
         if (job.webView != null) {
             WebView view = job.webView;
@@ -566,6 +583,12 @@ public class MainActivity extends Activity {
             job.webView = null;
         }
         job.resultViewActive = false;
+    }
+
+    private void releaseLensJobSession(LensJob job) {
+        if (job == null) return;
+        retainedLensWindows.remove(job);
+        destroyLensJobWebViewOnly(job);
         job.profileCookies = null;
         if (job.profileName != null) {
             try { ProfileStore.getInstance().deleteProfile(job.profileName); }
@@ -584,7 +607,10 @@ public class MainActivity extends Activity {
         }
         if (job.windowStatus != null)
             job.windowStatus.setText("Lens " + (job.index + 1) + " — انتهى جمع النتائج");
-        releaseLensJobSession(job);
+        // Keep this completed result WebView attached so the user can inspect it.
+        // It no longer counts against active concurrency; the oldest completed
+        // window is evicted only when a ninth result page needs a display slot.
+        job.resultViewActive = false;
         job.finished = true;
         openPendingLensResultPages();
         if (error != null && galleryStatus != null)
@@ -695,7 +721,7 @@ public class MainActivity extends Activity {
                     if (result.resultsPage != null && !result.resultsPage.isEmpty()) {
                         // The HTTP upload is complete; queue its independent result page.
                         // The next image upload is already allowed to start, while no more
-                        // than two Lens result WebViews remain active at the same time.
+                        // than MAX_ACTIVE_LENS_RESULT_VIEWS result WebViews remain active.
                         if (!job.resultQueued) {
                             job.resultQueued = true;
                             pendingLensResultPages.add(job);
