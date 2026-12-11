@@ -147,8 +147,10 @@ public class MainActivity extends Activity {
         final int browserIndex;
         final int expectedJobs;
         final ExecutorService cardWorker = Executors.newSingleThreadExecutor();
-        boolean cardDrainScheduled = false;
         boolean cardWaveDrained = false;
+        boolean cardTaskRunning = false;
+        int pendingCardTasks = 0;
+        final java.util.ArrayDeque<Runnable> waitingCardTasks = new java.util.ArrayDeque<>();
         final ArrayList<BrowserProductCard> products = new ArrayList<>();
         CookieManager cookies;
         boolean initialized = false;
@@ -511,8 +513,31 @@ public class MainActivity extends Activity {
         return lastBrowser < 0 ? 0 : (lastBrowser / 2) + 1;
     }
 
-    // Start the next pair only after both browsers in the current pair have
-    // finished their Lens collection and drained their own card queues.
+    // Queue card work without blocking a browser's single worker while its
+    // wave is waiting. This lets the previous pair drain completely.
+    private void dispatchBrowserCardTasks(BrowserSession session, int generation) {
+        if (session == null || !batchSearchActive || generation != batchGeneration) return;
+        Runnable next;
+        synchronized (session) {
+            if (session.cardTaskRunning || session.waitingCardTasks.isEmpty()) return;
+            final int wave;
+            synchronized (cardWaveLock) { wave = activeCardWave; }
+            if ((session.browserIndex / 2) > wave) return;
+            next = session.waitingCardTasks.pollFirst();
+            if (next == null) return;
+            session.cardTaskRunning = true;
+        }
+        try {
+            session.cardWorker.execute(next);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            synchronized (session) {
+                session.cardTaskRunning = false;
+                session.pendingCardTasks = Math.max(0, session.pendingCardTasks - 1);
+            }
+            scheduleCardWaveDrain(generation);
+        }
+    }
+
     private void scheduleCardWaveDrain(int generation) {
         if (!batchSearchActive || generation != batchGeneration) return;
         final int wave;
@@ -521,8 +546,7 @@ public class MainActivity extends Activity {
 
         for (int browser = wave * 2; browser < Math.min(BROWSER_COUNT, wave * 2 + 2); browser++) {
             BrowserSession session = browserSessions[browser];
-            if (session == null || session.cardWaveDrained || session.cardDrainScheduled) continue;
-
+            if (session == null || session.cardWaveDrained) continue;
             boolean browserJobsFinished = true;
             for (LensJob item : lensJobs) {
                 if (((item.index / IMAGES_PER_BROWSER) % BROWSER_COUNT) == browser
@@ -532,15 +556,9 @@ public class MainActivity extends Activity {
                 }
             }
             if (!browserJobsFinished) continue;
-
-            session.cardDrainScheduled = true;
-            try {
-                session.cardWorker.execute(() -> runOnUiThread(() -> {
-                    if (!batchSearchActive || generation != batchGeneration) return;
-                    session.cardWaveDrained = true;
-                    advanceCardWaveIfReady(generation);
-                }));
-            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            synchronized (session) {
+                if (session.pendingCardTasks != 0 || session.cardTaskRunning
+                        || !session.waitingCardTasks.isEmpty()) continue;
                 session.cardWaveDrained = true;
             }
         }
@@ -565,22 +583,12 @@ public class MainActivity extends Activity {
                 cardWaveLock.notifyAll();
             }
         }
+        for (int browser = (wave + 1) * 2;
+                browser < Math.min(BROWSER_COUNT, (wave + 1) * 2 + 2); browser++) {
+            dispatchBrowserCardTasks(browserSessions[browser], generation);
+        }
         scheduleCardWaveDrain(generation);
         maybeFinishBatchSearch();
-    }
-
-    private boolean awaitCardWave(BrowserSession session, int generation) {
-        synchronized (cardWaveLock) {
-            while (batchSearchActive && generation == batchGeneration
-                    && (session.browserIndex / 2) > activeCardWave) {
-                try { cardWaveLock.wait(); }
-                catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    return false;
-                }
-            }
-            return batchSearchActive && generation == batchGeneration;
-        }
     }
 
     private void failBatchLensWarmup(int generation, String message) {
@@ -1202,11 +1210,7 @@ public class MainActivity extends Activity {
         final String globalKey = localKey;
         if (owner.displayedKeys.contains(localKey) || !owner.pendingKeys.add(localKey)) return;
         final int generation = job.generation;
-        owner.cardWorker.execute(() -> {
-            if (!awaitCardWave(owner, generation)) {
-                runOnUiThread(() -> owner.pendingKeys.remove(localKey));
-                return;
-            }
+        Runnable cardTask = () -> {
             Bitmap bitmap = null;
             for (int attempt = 0; attempt < 3 && bitmap == null; attempt++) {
                 if (attempt > 0) {
@@ -1220,33 +1224,45 @@ public class MainActivity extends Activity {
             }
             final Bitmap downloaded = bitmap;
             runOnUiThread(() -> {
-                owner.pendingKeys.remove(localKey);
-                if (generation != batchGeneration || job.generation != generation) {
-                    if (downloaded != null && !downloaded.isRecycled()) downloaded.recycle();
-                    return;
-                }
-                if (downloaded == null || owner.displayedKeys.contains(localKey)) {
-                    if (downloaded != null && !downloaded.isRecycled()) downloaded.recycle();
-                    return;
-                }
+                try {
+                    owner.pendingKeys.remove(localKey);
+                    if (generation != batchGeneration || job.generation != generation) {
+                        if (downloaded != null && !downloaded.isRecycled()) downloaded.recycle();
+                        return;
+                    }
+                    if (downloaded == null || owner.displayedKeys.contains(localKey)) {
+                        if (downloaded != null && !downloaded.isRecycled()) downloaded.recycle();
+                        return;
+                    }
 
-                // Browser-local card creation happens before the shared aggregation step.
-                BrowserProductCard product = new BrowserProductCard(
-                        localKey, globalKey, productUrl, lensImageUrl, downloaded);
-                owner.products.add(product);
-                owner.displayedKeys.add(localKey);
-                owner.resultCardCount++;
-                if (owner.resultStatus != null) {
-                    owner.resultStatus.setText(owner.profileName + ": "
-                            + owner.resultCardCount + " منتجاً — جمع مستقل");
+                    // Browser-local card creation happens before the shared aggregation step.
+                    BrowserProductCard product = new BrowserProductCard(
+                            localKey, globalKey, productUrl, lensImageUrl, downloaded);
+                    owner.products.add(product);
+                    owner.displayedKeys.add(localKey);
+                    owner.resultCardCount++;
+                    if (owner.resultStatus != null) {
+                        owner.resultStatus.setText(owner.profileName + ": "
+                                + owner.resultCardCount + " منتجاً — جمع مستقل");
+                    }
+                    aggregateBrowserProductCard(product);
+                    product.bitmap = null;
+                    updateGalleryStatusCounter();
+                } finally {
+                    synchronized (owner) {
+                        owner.cardTaskRunning = false;
+                        owner.pendingCardTasks = Math.max(0, owner.pendingCardTasks - 1);
+                    }
+                    dispatchBrowserCardTasks(owner, generation);
+                    scheduleCardWaveDrain(generation);
                 }
-                aggregateBrowserProductCard(product);
-                // The unified ImageView owns the displayed bitmap; do not keep a second
-                // reference in the browser's historical card list.
-                product.bitmap = null;
-                updateGalleryStatusCounter();
             });
-        });
+        };
+        synchronized (owner) {
+            owner.pendingCardTasks++;
+            owner.waitingCardTasks.addLast(cardTask);
+        }
+        dispatchBrowserCardTasks(owner, generation);
     }
 
     // The only shared stage: deduplicate completed browser cards and append them
