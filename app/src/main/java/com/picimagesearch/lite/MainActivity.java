@@ -303,42 +303,25 @@ public class MainActivity extends Activity {
         }
     }
 
-    // Start each group of up to three images as a fresh Lens session.
-    // All images are already prepared; only session creation and upload are batched.
+    // Prepare every image locally, then create one Google Lens session.
+    // Uploads are strictly sequential: the next image starts as soon as the
+    // previous HTTP upload response returns. The cookie jar is kept throughout.
     private void beginBatchLensWarmup(int generation) {
         if (!batchSearchActive || generation != batchGeneration) return;
-        batchImageIndex = lensJobs.size(); // all batches are now scheduled
-        startLensBatch(generation, 0);
-    }
-
-    private void startLensBatch(int generation, int startIndex) {
-        if (!batchSearchActive || generation != batchGeneration) return;
-        if (startIndex >= lensJobs.size()) {
-            boolean allFinished = true;
-            for (LensJob job : lensJobs) if (!job.finished) { allFinished = false; break; }
-            if (allFinished) finishBatchSearch();
-            return;
-        }
-
-        final int endIndex = Math.min(startIndex + 3, lensJobs.size());
         batchWarmupStarted = true;
         batchWarmupComplete = false;
         batchCookiesCleared = false;
         batchWarmupGeneration = generation;
-        batchWarmupStartIndex = startIndex;
-        batchWarmupEndIndex = endIndex;
-        final long batchStartedAt = System.currentTimeMillis();
+        final long warmupStartedAt = System.currentTimeMillis();
 
         CookieManager cookies = CookieManager.getInstance();
         cookies.setAcceptCookie(true);
         cookies.removeAllCookies(removed -> {
             if (!batchSearchActive || generation != batchGeneration
-                    || generation != batchWarmupGeneration
-                    || startIndex != batchWarmupStartIndex) return;
+                    || generation != batchWarmupGeneration) return;
             cookies.flush();
             batchCookiesCleared = true;
 
-            // A separate warmup WebView belongs to this batch only.
             WebView warmup = new WebView(this);
             batchWarmupView = warmup;
             warmup.setVisibility(View.INVISIBLE);
@@ -354,23 +337,18 @@ public class MainActivity extends Activity {
                     if (!completed && url != null
                             && url.toLowerCase(java.util.Locale.US).contains("google.com")) {
                         completed = true;
-                        completeBatchLensWarmup(generation, startIndex, endIndex,
-                                batchStartedAt, warmup);
+                        completeBatchLensWarmup(generation, warmup);
                     }
                 }
             });
             warmup.loadUrl("https://lens.google.com/");
-            uiHandler.postDelayed(() -> completeBatchLensWarmup(generation, startIndex,
-                    endIndex, batchStartedAt, warmup), 5000);
+            uiHandler.postDelayed(() -> completeBatchLensWarmup(generation, warmup), 5000);
         });
     }
 
-    private void completeBatchLensWarmup(int generation, int startIndex, int endIndex,
-            long batchStartedAt, WebView warmup) {
+    private void completeBatchLensWarmup(int generation, WebView warmup) {
         if (!batchSearchActive || generation != batchGeneration
                 || generation != batchWarmupGeneration
-                || startIndex != batchWarmupStartIndex
-                || endIndex != batchWarmupEndIndex
                 || !batchCookiesCleared || batchWarmupComplete) return;
 
         batchWarmupComplete = true;
@@ -383,58 +361,35 @@ public class MainActivity extends Activity {
             warmup.destroy();
         }
         if (batchWarmupView == warmup) batchWarmupView = null;
+        batchImageIndex = 0;
+        status.setText("جارٍ إرسال الصور واحدة تلو الأخرى...");
+        startNextLensUpload(generation);
+    }
 
-        status.setText("جارٍ تشغيل دفعة البحث...");
-        activeBatchPendingUploads = 0;
-        for (int i = startIndex; i < endIndex; i++) {
-            LensJob job = lensJobs.get(i);
-            if (!isCurrentJob(job) || job.uploadImageBytes == null) continue;
+    private void startNextLensUpload(int generation) {
+        if (!batchSearchActive || generation != batchGeneration || !batchWarmupComplete) return;
+        while (batchImageIndex < lensJobs.size()) {
+            LensJob job = lensJobs.get(batchImageIndex++);
+            if (job.finished || job.uploadImageBytes == null) continue;
             createHiddenLensSession(job);
             job.uploadStarted = true;
-            activeBatchPendingUploads++;
             startLensUpload(job);
+            return;
         }
 
-        // The next batch gets a fresh cookie jar only after this batch's HTTP
-        // uploads have returned, and no sooner than 5 seconds after its start.
-        int nextStart = endIndex;
-        if (nextStart < lensJobs.size()) {
-            pendingNextBatchIndex = nextStart;
-            pendingNextBatchAt = batchStartedAt + 5000L;
-            pendingNextBatchGeneration = generation;
-            uiHandler.postDelayed(this::tryStartNextLensBatch,
-                    Math.max(0L, pendingNextBatchAt - System.currentTimeMillis()));
-            tryStartNextLensBatch();
-        } else {
-            boolean allFinished = true;
-            for (LensJob job : lensJobs) if (!job.finished) { allFinished = false; break; }
-            if (allFinished) finishBatchSearch();
+        boolean allFinished = true;
+        for (LensJob job : lensJobs) {
+            if (!job.finished) { allFinished = false; break; }
         }
+        if (allFinished) finishBatchSearch();
     }
 
     private void markLensUploadResponseFinished(LensJob job) {
         if (job == null || job.uploadResponseReceived) return;
         job.uploadResponseReceived = true;
-        if (job.generation == batchGeneration && activeBatchPendingUploads > 0)
-            activeBatchPendingUploads--;
-        tryStartNextLensBatch();
-    }
-
-    private void tryStartNextLensBatch() {
-        if (pendingNextBatchIndex < 0 || !batchSearchActive
-                || pendingNextBatchGeneration != batchGeneration
-                || activeBatchPendingUploads > 0) return;
-        long remaining = pendingNextBatchAt - System.currentTimeMillis();
-        if (remaining > 0) {
-            uiHandler.postDelayed(this::tryStartNextLensBatch, remaining);
-            return;
-        }
-        int next = pendingNextBatchIndex;
-        int generation = pendingNextBatchGeneration;
-        pendingNextBatchIndex = -1;
-        pendingNextBatchAt = 0L;
-        pendingNextBatchGeneration = -1;
-        startLensBatch(generation, next);
+        // Do not wait for a batch, timer, or the previous result page.
+        // The next image starts immediately after this upload response.
+        startNextLensUpload(job.generation);
     }
 
     private void failBatchLensWarmup(int generation, String message) {
