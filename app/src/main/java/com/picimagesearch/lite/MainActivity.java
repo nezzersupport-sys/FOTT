@@ -71,6 +71,8 @@ public class MainActivity extends Activity {
     private final ArrayList<Uri> batchImages = new ArrayList<>();
     private final ArrayList<LensJob> lensJobs = new ArrayList<>();
     // Show up to eight independent Google Lens result pages simultaneously.
+    // Concurrency safety only: total selected image count is intentionally unlimited.
+    // Every LensJob is retained in lensJobs and drained by startNextLensUpload().
     private static final int MAX_ACTIVE_LENS_RESULT_VIEWS = 8;
     private final ArrayList<LensJob> pendingLensResultPages = new ArrayList<>();
     private LinearLayout lensWindowsPanel, lensWindowsGrid, currentLensWindowRow;
@@ -292,7 +294,8 @@ public class MainActivity extends Activity {
             lensJobs.add(job);
             createLensJobResultSection(job);
         }
-        // Prepare and retain every selected image locally before any timed upload begins.
+        // No total-image cap: create one queued LensJob and result section for every
+        // distinct selected URI. Upload scheduling drains the complete list.
         prepareBatchImages(generation);
     }
 
@@ -389,6 +392,7 @@ public class MainActivity extends Activity {
 
     private void startNextLensUpload(int generation) {
         if (!batchSearchActive || generation != batchGeneration || !batchWarmupComplete) return;
+        // Unbounded total queue: continue until every selected image has been attempted.
         while (batchImageIndex < lensJobs.size()) {
             LensJob job = lensJobs.get(batchImageIndex++);
             if (job.finished || job.uploadImageBytes == null) continue;
@@ -847,7 +851,7 @@ public class MainActivity extends Activity {
         lensWindowsPanel.setOrientation(LinearLayout.VERTICAL);
         lensWindowsPanel.setPadding(dp(5), dp(4), dp(5), dp(4));
         TextView lensWindowsHeading = new TextView(this);
-        lensWindowsHeading.setText("نوافذ Google Lens — حتى 8 عمليات بالتوازي");
+        lensWindowsHeading.setText("نوافذ Google Lens — جميع الصور دون حد إجمالي (8 عمليات بالتوازي)");
         lensWindowsHeading.setTextSize(15);
         lensWindowsHeading.setTypeface(null, Typeface.BOLD);
         lensWindowsHeading.setTextColor(0xFF172033);
