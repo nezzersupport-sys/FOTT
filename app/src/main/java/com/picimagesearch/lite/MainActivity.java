@@ -67,16 +67,16 @@ public class MainActivity extends Activity {
     private final Set<String> pendingProductKeys = new LinkedHashSet<>();
     private final ArrayList<Uri> batchImages = new ArrayList<>();
     private final ArrayList<LensJob> lensJobs = new ArrayList<>();
-    // Six isolated browser profiles; each profile handles two images sequentially.
-    private static final int BROWSER_COUNT = 6;
-    private static final int IMAGES_PER_BROWSER = 2;
-    private static final int MAX_ACTIVE_LENS_RESULT_VIEWS = 12;
+    // Twenty independent browser workers; each browser receives one image per wave.
+    private static final int BROWSER_COUNT = 20;
+    private static final int IMAGES_PER_BROWSER = 1;
+    private static final int MAX_ACTIVE_LENS_RESULT_VIEWS = 20;
     private final int[] browserNextSequence = new int[BROWSER_COUNT];
     private int activeBrowserPair = 0;
     private int activePairPendingSearches = 0;
     private final ArrayList<LensJob> pendingLensResultPages = new ArrayList<>();
-    // Keep the twelve most recent result WebViews visible.
-    private static final int MAX_RETAINED_LENS_WINDOWS = 12;
+    // Keep all twenty result WebViews visible together.
+    private static final int MAX_RETAINED_LENS_WINDOWS = 20;
     private final ArrayList<LensJob> retainedLensWindows = new ArrayList<>();
     private LinearLayout lensWindowsPanel, lensWindowsGrid, currentLensWindowRow;
     private TextView lensWindowsStatus;
@@ -458,9 +458,9 @@ public class MainActivity extends Activity {
         startNextLensUpload(generation);
     }
 
-    // Only two browser profiles search at once: pairs 1-2, 3-4, then 5-6.
-    // Each profile handles its two assigned images sequentially. Once both searches
-    // in the active pair have returned, the next pair starts immediately.
+    // Launch all twenty browser workers together. Each worker takes exactly one image
+    // in the current wave; the next wave starts only after all uploads in this wave
+    // have returned. Card collection remains independent and continues in parallel.
     private void startNextLensUpload(int generation) {
         if (!batchSearchActive || generation != batchGeneration || !batchWarmupComplete) return;
         startActiveBrowserPair(generation);
@@ -468,50 +468,41 @@ public class MainActivity extends Activity {
 
     private void startActiveBrowserPair(int generation) {
         if (!batchSearchActive || generation != batchGeneration) return;
-        int pairSlot = activeBrowserPair % (BROWSER_COUNT / 2);
-        int firstBrowser = pairSlot * 2;
         activePairPendingSearches = 0;
-        startNextLensUploadForBrowser(firstBrowser, generation);
-        startNextLensUploadForBrowser(firstBrowser + 1, generation);
+        for (int browser = 0; browser < BROWSER_COUNT; browser++)
+            startNextLensUploadForBrowser(browser, generation);
         if (activePairPendingSearches == 0) {
             activeBrowserPair++;
-            int group = activeBrowserPair / (BROWSER_COUNT / 2);
-            int nextFirst = (activeBrowserPair % (BROWSER_COUNT / 2)) * 2;
-            int nextIndexA = group * BROWSER_COUNT * IMAGES_PER_BROWSER + nextFirst * IMAGES_PER_BROWSER;
-            int nextIndexB = nextIndexA + IMAGES_PER_BROWSER;
-            if (nextIndexA < lensJobs.size() || nextIndexB < lensJobs.size())
-                startActiveBrowserPair(generation);
-            else
-                maybeFinishBatchSearch();
+            boolean hasNextWave = false;
+            for (int browser = 0; browser < BROWSER_COUNT; browser++) {
+                if (activeBrowserPair * BROWSER_COUNT + browser < lensJobs.size()) {
+                    hasNextWave = true;
+                    break;
+                }
+            }
+            if (hasNextWave) startActiveBrowserPair(generation);
+            else maybeFinishBatchSearch();
         }
     }
 
     private void startNextLensUploadForBrowser(int browser, int generation) {
         if (!batchSearchActive || generation != batchGeneration || !batchWarmupComplete
-                || browser < 0 || browser >= BROWSER_COUNT
-                || browser / 2 != (activeBrowserPair % (BROWSER_COUNT / 2))) return;
-        while (true) {
-            int sequence = browserNextSequence[browser];
-            int group = activeBrowserPair / (BROWSER_COUNT / 2);
-            if (sequence / IMAGES_PER_BROWSER != group) return;
-            int index = group * BROWSER_COUNT * IMAGES_PER_BROWSER
-                    + browser * IMAGES_PER_BROWSER + (sequence % IMAGES_PER_BROWSER);
-            if (index >= lensJobs.size()) return;
-            browserNextSequence[browser]++;
-            LensJob job = lensJobs.get(index);
-            if (job.finished || job.uploadImageBytes == null) continue;
-            job.uploadStarted = true;
-            activePairPendingSearches++;
-            prepareLensJobSession(job, () -> startLensUpload(job));
-            return;
-        }
+                || browser < 0 || browser >= BROWSER_COUNT) return;
+        int sequence = browserNextSequence[browser];
+        if (sequence != activeBrowserPair) return;
+        int index = activeBrowserPair * BROWSER_COUNT + browser;
+        if (index >= lensJobs.size()) return;
+        browserNextSequence[browser]++;
+        LensJob job = lensJobs.get(index);
+        if (job.finished || job.uploadImageBytes == null) return;
+        job.uploadStarted = true;
+        activePairPendingSearches++;
+        prepareLensJobSession(job, () -> startLensUpload(job));
     }
 
     private void markLensUploadResponseFinished(LensJob job) {
         if (job == null || job.uploadResponseReceived) return;
         job.uploadResponseReceived = true;
-        int browser = (job.index / IMAGES_PER_BROWSER) % BROWSER_COUNT;
-        startNextLensUploadForBrowser(browser, job.generation);
         if (job.generation == batchGeneration && activePairPendingSearches > 0)
             activePairPendingSearches--;
         if (job.generation == batchGeneration && activePairPendingSearches == 0) {
@@ -522,10 +513,7 @@ public class MainActivity extends Activity {
 
     private boolean allBrowserJobsDispatched() {
         for (int browser = 0; browser < BROWSER_COUNT; browser++) {
-            int sequence = browserNextSequence[browser];
-            int group = sequence / IMAGES_PER_BROWSER;
-            int nextIndex = group * BROWSER_COUNT * IMAGES_PER_BROWSER
-                    + browser * IMAGES_PER_BROWSER + (sequence % IMAGES_PER_BROWSER);
+            int nextIndex = browserNextSequence[browser] * BROWSER_COUNT + browser;
             if (nextIndex < lensJobs.size()) return false;
         }
         return true;
@@ -549,8 +537,8 @@ public class MainActivity extends Activity {
         finishBatchSearch();
     }
 
-    // Card extraction is independent of the search-pair scheduler. Cards from
-    // earlier browsers keep downloading while later browser pairs are searching.
+    // Card extraction is independent of the twenty-browser upload waves. Cards
+    // already found keep downloading while all browser workers continue searching.
     private void dispatchBrowserCardTasks(BrowserSession session, int generation) {
         if (session == null || !batchSearchActive || generation != batchGeneration) return;
         Runnable next;
@@ -693,8 +681,8 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(0, -2, 1f);
         cardParams.setMargins(dp(2), dp(3), dp(2), dp(3));
         TextView label = new TextView(this);
-        label.setText("المتصفح " + (((job.index / 2) % BROWSER_COUNT) + 1)
-                + " — الصورة " + ((job.index % 2) + 1) + " — Lens " + (job.index + 1));
+        label.setText("المتصفح " + ((job.index % BROWSER_COUNT) + 1)
+                + " — الصورة 1 — Lens " + (job.index + 1));
         label.setTextSize(12);
         label.setTypeface(null, Typeface.BOLD);
         label.setTextColor(0xFF263247);
@@ -703,7 +691,7 @@ public class MainActivity extends Activity {
         web.setAlpha(1f);
         // Compact tiles let more independent Lens pages fit in the visible monitor.
         card.addView(web, new LinearLayout.LayoutParams(-1, dp(125)));
-        // Keep at most twelve real result pages attached. Evict only completed pages.
+        // Keep all twenty real result pages attached; evict only if the limit is exceeded.
         while (retainedLensWindows.size() >= MAX_RETAINED_LENS_WINDOWS) {
             LensJob evict = null;
             for (LensJob candidate : retainedLensWindows) {
@@ -816,7 +804,7 @@ public class MainActivity extends Activity {
         for (LensJob item : lensJobs) if (item.finished) finished++;
         if (galleryStatus != null && finished < lensJobs.size())
             galleryStatus.setText("اكتمل " + finished + " من " + lensJobs.size() + " بحث — النتائج: " + galleryCardCount);
-        // Finish only after all six browser queues have dispatched every image.
+        // Finish only after all twenty browser workers have dispatched every image.
         maybeFinishBatchSearch();
     }
 
@@ -877,8 +865,7 @@ public class MainActivity extends Activity {
             attachVisibleLensWindow(job, web);
             if (job.windowStatus != null)
                 job.windowStatus.setText("المتصفح " + (browserIndex + 1)
-                        + " — الصورة " + ((job.index % IMAGES_PER_BROWSER) + 1)
-                        + " — تجهيز");
+                        + " — الصورة 1 — تجهيز");
             ready.run();
         } catch (Exception e) {
             finishLensJob(job, "تعذر تجهيز نافذة المتصفح: " + safeMessage(e));
@@ -1067,7 +1054,7 @@ public class MainActivity extends Activity {
         lensWindowsPanel.setOrientation(LinearLayout.VERTICAL);
         lensWindowsPanel.setPadding(dp(5), dp(4), dp(5), dp(4));
         TextView lensWindowsHeading = new TextView(this);
-        lensWindowsHeading.setText("6 متصفحات مستقلة — صورتان لكل متصفح (12 نافذة بحث)");
+        lensWindowsHeading.setText("20 متصفحًا مستقلًا — صورة واحدة لكل متصفح (20 نافذة بحث متزامنة)");
         lensWindowsHeading.setTextSize(15);
         lensWindowsHeading.setTypeface(null, Typeface.BOLD);
         lensWindowsHeading.setTextColor(0xFF172033);
