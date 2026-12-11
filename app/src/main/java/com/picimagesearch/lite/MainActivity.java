@@ -107,6 +107,7 @@ public class MainActivity extends Activity {
         String profileName;
         CookieManager profileCookies;
         String resultPageUrl;
+        String responseHtml;
         byte[] uploadImageBytes;
         LinearLayout resultSection;
         LinearLayout windowCard;
@@ -501,7 +502,14 @@ public class MainActivity extends Activity {
         // Open the result URL returned for this image directly. Its upload has
         // already been acknowledged and its cookies stored before this point.
         job.resultNavigationStarted = true;
-        web.loadUrl(job.resultPageUrl);
+        if (job.responseHtml != null && !job.responseHtml.trim().isEmpty()) {
+            // Display the exact HTML returned by this image's upload response.
+            // Re-fetching the one-time result URL can leave isolated profiles blank.
+            web.loadDataWithBaseURL(job.resultPageUrl, job.responseHtml,
+                    "text/html", "UTF-8", job.resultPageUrl);
+        } else {
+            web.loadUrl(job.resultPageUrl);
+        }
         uiHandler.postDelayed(() -> {
             if (isCurrentJob(job) && !job.pollingStarted)
                 finishLensJob(job, "انتهت مهلة فتح نتائج Lens");
@@ -746,6 +754,7 @@ public class MainActivity extends Activity {
                     collectedLensLinks.addAll(result.aliexpressUrls);
                     job.resultsLoaded = true;
                     job.resultPageUrl = result.resultsPage;
+                    job.responseHtml = result.responseHtml;
                     if (result.resultsPage != null && !result.resultsPage.isEmpty()) {
                         // The HTTP upload is complete; queue its independent result page.
                         // The next image upload is already allowed to start, while no more
