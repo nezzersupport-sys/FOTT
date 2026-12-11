@@ -88,6 +88,12 @@ public class MainActivity extends Activity {
         boolean uploadResponseReceived = false;
         String resultPageUrl;
         byte[] uploadImageBytes;
+        LinearLayout resultSection;
+        LinearLayout resultGrid;
+        LinearLayout currentRow;
+        int resultCardCount = 0;
+        final Set<String> displayedKeys = new LinkedHashSet<>();
+        final Set<String> pendingKeys = new LinkedHashSet<>();
         int pollCount = 0;
         int stableBottomPolls = 0;
         int lastHeight = -1;
@@ -271,7 +277,9 @@ public class MainActivity extends Activity {
 
         final int generation = batchGeneration;
         for (int i = 0; i < batchImages.size(); i++) {
-            lensJobs.add(new LensJob(batchImages.get(i), i, generation));
+            LensJob job = new LensJob(batchImages.get(i), i, generation);
+            lensJobs.add(job);
+            createLensJobResultSection(job);
         }
         // Prepare and retain every selected image locally before any timed upload begins.
         prepareBatchImages(generation);
@@ -644,7 +652,11 @@ public class MainActivity extends Activity {
 
     private void updateGalleryStatusCounter() {
         if (galleryStatus != null) {
-            galleryStatus.setText("نتائج البحث الجارية: " + galleryCardCount);
+            int total = 0;
+            for (LensJob job : lensJobs) total += job.resultCardCount;
+            galleryCardCount = total;
+            galleryStatus.setText("إجمالي النتائج: " + total
+                    + " — عمليات البحث: " + lensJobs.size());
         }
     }
 
@@ -746,10 +758,9 @@ public class MainActivity extends Activity {
         if (job == null || job.generation != batchGeneration
                 || productUrl == null || productUrl.isEmpty()
                 || lensImageUrl == null || lensImageUrl.isEmpty()) return;
-        final String key = productUrl + "|" + lensImageUrl;
-        // Reserve only while a download is in flight. A failed download must
-        // not poison the permanent displayed-key set and block a later retry.
-        if (displayedProductKeys.contains(key) || !pendingProductKeys.add(key)) return;
+        final String key = productUrl + "|" + imageDedupKey(lensImageUrl);
+        // Deduplicate only inside this image's independent search.
+        if (job.displayedKeys.contains(key) || !job.pendingKeys.add(key)) return;
         final int generation = job.generation;
         imageLoader.execute(() -> {
             Bitmap bitmap = null;
@@ -765,7 +776,7 @@ public class MainActivity extends Activity {
             }
             final Bitmap downloaded = bitmap;
             runOnUiThread(() -> {
-                pendingProductKeys.remove(key);
+                job.pendingKeys.remove(key);
                 // A late download from an older search must never enter the
                 // currently visible gallery.
                 if (generation != batchGeneration || job.generation != generation) {
@@ -773,13 +784,13 @@ public class MainActivity extends Activity {
                     return;
                 }
                 if (downloaded == null) return; // eligible for a future retry
-                if (displayedProductKeys.contains(key)) {
+                if (job.displayedKeys.contains(key)) {
                     downloaded.recycle();
                     return;
                 }
-                addLensProductCard(downloaded, productUrl);
-                // Mark displayed only after the card was actually inserted.
-                displayedProductKeys.add(key);
+                addLensProductCard(job, downloaded, productUrl);
+                // Mark displayed only after this job's card was inserted.
+                job.displayedKeys.add(key);
             });
         });
     }
@@ -803,43 +814,96 @@ public class MainActivity extends Activity {
         if (galleryStatus != null) updateGalleryStatusCounter();
     }
 
-    private void addLensProductCard(Bitmap bitmap,String url) {
-        if(bitmap==null||galleryGrid==null)return;
+    private void createLensJobResultSection(LensJob job) {
+        if (job == null || galleryGrid == null) return;
+        LinearLayout section = new LinearLayout(this);
+        section.setOrientation(LinearLayout.VERTICAL);
+        section.setPadding(dp(7), dp(8), dp(7), dp(10));
+        android.graphics.drawable.GradientDrawable background =
+                new android.graphics.drawable.GradientDrawable();
+        background.setColor(0xFFFFFFFF);
+        background.setCornerRadius(dp(12));
+        section.setBackground(background);
+        LinearLayout.LayoutParams sectionParams =
+                new LinearLayout.LayoutParams(-1, -2);
+        sectionParams.setMargins(dp(4), dp(5), dp(4), dp(8));
+
+        LinearLayout heading = new LinearLayout(this);
+        heading.setOrientation(LinearLayout.HORIZONTAL);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView sourceImage = new ImageView(this);
+        sourceImage.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        sourceImage.setBackgroundColor(0xFFE8EBF0);
+        LinearLayout.LayoutParams imageParams =
+                new LinearLayout.LayoutParams(dp(54), dp(54));
+        imageParams.setMargins(0, 0, dp(10), 0);
+        heading.addView(sourceImage, imageParams);
+        try {
+            sourceImage.setImageURI(job.image);
+        } catch (Exception ignored) { }
+        TextView label = new TextView(this);
+        label.setText("نتائج الصورة " + (job.index + 1));
+        label.setTextSize(17);
+        label.setTypeface(null, Typeface.BOLD);
+        label.setTextColor(0xFF172033);
+        heading.addView(label, new LinearLayout.LayoutParams(0, -2, 1f));
+        section.addView(heading, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView count = new TextView(this);
+        count.setText("جارٍ البحث عن المنتجات...");
+        count.setTextSize(12);
+        count.setTextColor(0xFF596579);
+        LinearLayout.LayoutParams countParams =
+                new LinearLayout.LayoutParams(-1, -2);
+        countParams.topMargin = dp(5);
+        section.addView(count, countParams);
+        job.resultGrid = new LinearLayout(this);
+        job.resultGrid.setOrientation(LinearLayout.VERTICAL);
+        section.addView(job.resultGrid, new LinearLayout.LayoutParams(-1, -2));
+        job.resultSection = section;
+        galleryGrid.addView(section, sectionParams);
+    }
+
+    private void addLensProductCard(LensJob job, Bitmap bitmap, String url) {
+        if (job == null || bitmap == null || job.resultGrid == null) return;
         revealProductGallery();
-        if(galleryCardCount%2==0){
-            currentGalleryRow=new LinearLayout(this);
-            currentGalleryRow.setOrientation(LinearLayout.HORIZONTAL);
-            galleryGrid.addView(currentGalleryRow,new LinearLayout.LayoutParams(-1,-2));
+        if (job.resultCardCount % 2 == 0) {
+            job.currentRow = new LinearLayout(this);
+            job.currentRow.setOrientation(LinearLayout.HORIZONTAL);
+            job.resultGrid.addView(job.currentRow,
+                    new LinearLayout.LayoutParams(-1, -2));
         }
-        FrameLayout card=new FrameLayout(this);
+        FrameLayout card = new FrameLayout(this);
         android.graphics.drawable.GradientDrawable cardOutline =
                 new android.graphics.drawable.GradientDrawable();
         cardOutline.setColor(0xFFFFFFFF);
         cardOutline.setCornerRadius(dp(14));
-        cardOutline.setStroke(dp(3), 0xFFE53935);
+        cardOutline.setStroke(dp(2), 0xFFE53935);
         card.setBackground(cardOutline);
         card.setClipToOutline(true);
         card.setElevation(dp(2));
-        ImageView image=new ImageView(this);
+        ImageView image = new ImageView(this);
         image.setImageBitmap(bitmap);
         image.setScaleType(ImageView.ScaleType.CENTER_CROP);
         image.setBackgroundColor(0xFFE8EBF0);
-        card.addView(image,new FrameLayout.LayoutParams(-1,-1));
-        LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(0,dp(174),1f);
-        params.setMargins(dp(5),dp(4),dp(5),dp(4));
-        currentGalleryRow.addView(card,params);
-        // Open the already-canonical product URL immediately on tap.
-        // No reachability request or preflight check is performed.
+        card.addView(image, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout.LayoutParams params =
+                new LinearLayout.LayoutParams(0, dp(174), 1f);
+        params.setMargins(dp(5), dp(4), dp(5), dp(4));
+        job.currentRow.addView(card, params);
         card.setOnClickListener(v -> openProductFromCard(url));
-        // Keep each row at two weighted slots. A temporary spacer after
-        // the first card changes row measurement when the next card arrives.
-        galleryCardCount++;
-        if(galleryStatus!=null)updateGalleryStatusCounter();
+        job.resultCardCount++;
+        if (job.resultSection != null && job.resultSection.getChildCount() > 1) {
+            View countView = job.resultSection.getChildAt(1);
+            if (countView instanceof TextView)
+                ((TextView) countView).setText("النتائج المكتشفة: " + job.resultCardCount);
+        }
+        updateGalleryStatusCounter();
     }
 
-        // Compatibility wrapper for the unused legacy candidate flow.
+    // Compatibility wrapper for the unused legacy candidate flow.
     private void addProductImageCard(Bitmap bitmap, String url) {
-        addLensProductCard(bitmap, url);
+        if (!lensJobs.isEmpty()) addLensProductCard(lensJobs.get(0), bitmap, url);
     }
 
     private void openProductFromCard(String url) {
