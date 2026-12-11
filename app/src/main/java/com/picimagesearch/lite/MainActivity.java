@@ -346,9 +346,13 @@ public class MainActivity extends Activity {
         pendingProductKeys.clear();
         status.setText("جارٍ تجهيز جلسة البحث...");
         for (int i = 0; i < BROWSER_COUNT; i++) {
-            int firstImage = i * IMAGES_PER_BROWSER;
-            int jobsForBrowser = Math.max(0,
-                    Math.min(IMAGES_PER_BROWSER, batchImages.size() - firstImage));
+            int jobsForBrowser = 0;
+            for (int firstImage = i * IMAGES_PER_BROWSER;
+                    firstImage < batchImages.size();
+                    firstImage += BROWSER_COUNT * IMAGES_PER_BROWSER) {
+                jobsForBrowser += Math.min(IMAGES_PER_BROWSER,
+                        batchImages.size() - firstImage);
+            }
             browserSessions[i] = jobsForBrowser == 0 ? null
                     : new BrowserSession("lens_g" + batchGeneration + "_b" + (i + 1),
                             i, jobsForBrowser);
@@ -932,7 +936,7 @@ public class MainActivity extends Activity {
             });
         } catch (Exception e) {
             finishLensJob(job, "تعذر إنشاء جلسة المتصفح المستقلة: " + safeMessage(e));
-            startNextLensUploadForBrowser((job.index / IMAGES_PER_BROWSER) % BROWSER_COUNT, job.generation);
+            markLensUploadResponseFinished(job);
         }
     }
 
