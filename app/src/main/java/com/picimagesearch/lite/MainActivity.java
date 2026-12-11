@@ -1144,22 +1144,21 @@ public class MainActivity extends Activity {
         }
     }
 
-    // Each browser owns an independent card collector and image-download worker.
-    // Only aggregateBrowserProductCard writes into the single shared gallery.
+    // Use the proven shared image-download path from the working build.
+    // Lens windows remain independent; only product-card downloading is shared.
     private void queueLensProductCard(LensJob job, String productUrl, String lensImageUrl) {
-        if (job == null || job.browserSession == null || job.generation != batchGeneration
+        if (job == null || job.generation != batchGeneration
                 || productUrl == null || productUrl.isEmpty()
                 || lensImageUrl == null || lensImageUrl.isEmpty()) return;
-        final BrowserSession owner = job.browserSession;
-        final String localKey = productUrl + "|" + imageDedupKey(lensImageUrl);
-        final String globalKey = localKey;
-        if (owner.displayedKeys.contains(localKey) || !owner.pendingKeys.add(localKey)) return;
+        final String key = productUrl + "|" + lensImageUrl;
+        // Reserve only while a download is in flight. A failed download remains retryable.
+        if (displayedProductKeys.contains(key) || !pendingProductKeys.add(key)) return;
         final int generation = job.generation;
-        Runnable cardTask = () -> {
+        imageLoader.execute(() -> {
             Bitmap bitmap = null;
             for (int attempt = 0; attempt < 3 && bitmap == null; attempt++) {
                 if (attempt > 0) {
-                    try { Thread.sleep(350L * attempt); }
+                    try { Thread.sleep(700L * attempt); }
                     catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
                         break;
@@ -1169,54 +1168,23 @@ public class MainActivity extends Activity {
             }
             final Bitmap downloaded = bitmap;
             runOnUiThread(() -> {
-                try {
-                    owner.pendingKeys.remove(localKey);
-                    if (generation != batchGeneration || job.generation != generation) {
-                        if (downloaded != null && !downloaded.isRecycled()) downloaded.recycle();
-                        return;
-                    }
-                    if (downloaded == null || owner.displayedKeys.contains(localKey)) {
-                        if (downloaded != null && !downloaded.isRecycled()) downloaded.recycle();
-                        return;
-                    }
-
-                    // Browser-local card creation happens before the shared aggregation step.
-                    BrowserProductCard product = new BrowserProductCard(
-                            localKey, globalKey, productUrl, lensImageUrl, downloaded);
-                    owner.products.add(product);
-                    owner.displayedKeys.add(localKey);
-                    owner.resultCardCount++;
-                    if (owner.resultStatus != null) {
-                        owner.resultStatus.setText(owner.profileName + ": "
-                                + owner.resultCardCount + " منتجاً — جمع مستقل");
-                    }
-                    aggregateBrowserProductCard(product);
-                    product.bitmap = null;
-                    updateGalleryStatusCounter();
-                } finally {
-                    synchronized (owner) {
-                        owner.cardTaskRunning = false;
-                        owner.pendingCardTasks = Math.max(0, owner.pendingCardTasks - 1);
-                    }
-                    dispatchBrowserCardTasks(owner, generation);
-                    scheduleCardWaveDrain(generation);
+                pendingProductKeys.remove(key);
+                // Never let a late result from an older batch enter the current gallery.
+                if (generation != batchGeneration || job.generation != generation) {
+                    if (downloaded != null && !downloaded.isRecycled()) downloaded.recycle();
+                    return;
                 }
+                if (downloaded == null) return;
+                if (displayedProductKeys.contains(key)) {
+                    downloaded.recycle();
+                    return;
+                }
+                addLensProductCard(downloaded, productUrl);
+                // Record the key only after adding the card.
+                displayedProductKeys.add(key);
+                updateGalleryStatusCounter();
             });
-        };
-        synchronized (owner) {
-            owner.pendingCardTasks++;
-            owner.waitingCardTasks.addLast(cardTask);
-        }
-        dispatchBrowserCardTasks(owner, generation);
-    }
-
-    // The only shared stage: deduplicate completed browser cards and append them
-    // to the one visible product gallery. Browser collectors never wait on each other.
-    private void aggregateBrowserProductCard(BrowserProductCard product) {
-        if (product == null || product.bitmap == null || product.bitmap.isRecycled()) return;
-        if (!displayedProductKeys.add(product.globalKey)) return;
-        addLensProductCard(product.bitmap, product.productUrl);
-        product.bitmap = null;
+        });
     }
 
     private String imageDedupKey(String imageUrl) {
